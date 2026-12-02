@@ -98,6 +98,7 @@ export class Store {
   project!: Project;
   state: {
     appliedSnapshotHash: string | null;
+    appliedGitCommit?: string | null;
     sessionId: string | null;
     runId: string | null;
     checkpoint?: CheckpointInfo;
@@ -111,6 +112,12 @@ export class Store {
     this.skillDir = path.join(root, ".agents");
   }
   projectManifest(directory = this.codeDir) { return manifest(directory, this.layout === "folder" ? ["AGENTS.md"] : []); }
+  private async hasGit() {
+    return fs.lstat(path.join(this.codeDir, ".git")).then(() => true, error => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    });
+  }
   async init() {
     await ensureRoot(this.root);
     await ensureRoot(this.dataDir);
@@ -129,8 +136,8 @@ export class Store {
       this.project = { name: this.layout === "folder" ? path.basename(this.root).slice(0,80) : "My Project", sections: [], documents: [] };
       for (const name of DEFAULT_SECTION_NAMES)
         this.appendSection(name);
-      if (this.layout === "folder") {
-        // Seed only a newly initialized project, never alter a saved baseline.
+      if (this.layout === "folder" && !await this.hasGit()) {
+        // Existing Git projects start from their committed files.
         const launch = launcher();
         const launcherPath = await checkedPath(this.codeDir,launch.filename,true);
         await fs.writeFile(launcherPath,launch.stub,{flag:"wx"}).catch(e=>{if(e.code!=="EEXIST")throw e;});
@@ -151,7 +158,7 @@ export class Store {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     }
-    if (this.layout === "folder" && !this.state.appliedSnapshotHash && !Object.keys(await this.projectManifest()).length) {
+    if (this.layout === "folder" && !this.state.appliedSnapshotHash && !await this.hasGit() && !Object.keys(await this.projectManifest()).length) {
       const active = await checkedPath(this.dataDir,"workflow-active.json");
       const hasRun = await fs.lstat(active).then(()=>true).catch(e=>{if(e.code === "ENOENT")return false;throw e;});
       if (!hasRun) await fs.writeFile(await checkedPath(this.codeDir,launcher().filename,true),launcher().stub,{flag:"wx"}).catch(e=>{if(e.code!=="EEXIST")throw e;});
@@ -562,8 +569,10 @@ export class Store {
       catch(e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
       const block = `${begin}\n## open-template\nRead .project-studio/workspace/spec/index.json for current section documents and .agents/skills/ for section guidance. Explicit user requirements override AI decisions. Code lives at this repository root. Studio owns .project-studio/ and the managed section skills; do not edit definitions or run history directly.\n${end}`;
       const start = existing.indexOf(begin), finish = existing.indexOf(end);
+      // Preserve an imported repository's own instructions and Git baseline.
+      if (existing && start === -1 && await this.hasGit()) return;
       const next = start >= 0 && finish >= start ? existing.slice(0,start) + block + existing.slice(finish + end.length) : existing + (existing ? "\n\n" : "") + block + "\n";
-      await atomicWrite(this.root,"AGENTS.md",next);
+      if (next !== existing) await atomicWrite(this.root,"AGENTS.md",next);
     }
   }
   async snapshot(): Promise<Snapshot> {

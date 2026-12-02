@@ -19,6 +19,7 @@ import { launcher, hostPlatform } from "./launcher.js";
 import { MAX_FILE_BYTES, findOversize } from "./files.js";
 
 import {selectPipeline} from "./workflow/selection.js";
+import { GitWorkspace } from "./workflow/git-workspace.js";
 
 const sectionFocus = (slug?: string) => ["features", "design", "architecture", "testing"].includes(slug ?? "") ? slug! : "generic";
 const stamp = () => new Date().toISOString();
@@ -61,7 +62,9 @@ export class Workflows {
   constructor(private store: Store, public agent: CodingAgent = new AgentCLIs()) {}
   private dir(id: string) { z.string().uuid().parse(id); return `workflows/${id}`; }
   private async root(w: Workflow) { return checkedPath(this.store.dataDir, `${this.dir(w.id)}/project`); }
-  private async output(w: Workflow) { return checkedPath(this.store.dataDir, `${this.dir(w.id)}/project/output`); }
+  private async output(w: Workflow) { return w.git ? this.store.codeDir : checkedPath(this.store.dataDir, `${this.dir(w.id)}/project/output`); }
+  private git() { return new GitWorkspace(this.store.codeDir); }
+  private decisionPath(w: Workflow) { return w.git ? `.studio-tmp/decisions-${w.id}.json` : ".studio/decisions.json"; }
   private persist(w: Workflow) {
     w.updatedAt = stamp();
     const data = JSON.stringify(w);
@@ -73,47 +76,59 @@ export class Workflows {
     let id: string;
     try { id = (await this.store.load<{ id: string }>("workflow-active.json")).id; }
     catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return; throw e; }
-    this.active = await this.get(id);
-    if(this.active.cancellationRequested&&this.active.status!=="accepted"){await this.discardCancelled(this.active);return;}
-    if (this.store.layout === "folder" && this.active.workspaceRoot !== this.store.root) {
-      // CLI session paths are machine-specific; saved source/progress is portable.
-      this.active.sessions = {}; this.active.workspaceRoot = this.store.root;
-      await this.persist(this.active);
+    const w = this.active = await this.get(id);
+    if (w.cancellationRequested && w.status !== "accepted") {
+      if (!w.cancelled && !this.refusedGitCancellation(w))
+        await this.discardCancelled(w).catch(error => this.saveCancellationFailure(w, error));
+      return;
     }
-    let transaction: { prior: Store["state"], revisions?: { n: number; hash: string; workflowId: string; appliedAt: string; sectionIds?: string[] }[] } | undefined;
-    try { transaction = await this.store.load(`${this.dir(id)}/accepting.json`); }
+    if (this.store.layout === "folder" && w.workspaceRoot !== this.store.root) {
+      // CLI session paths are machine-specific; saved source/progress is portable.
+      w.sessions = {}; w.workspaceRoot = this.store.root;
+      await this.persist(w);
+    }
+    if (w.git) await this.recoverGit(w);
+    else await this.recoverDraft(w);
+    w.applying = false;
+    if (w.status === "running") {
+      w.status = "paused";
+      w.error = w.git ? "Studio stopped during this run. The working tree retains the interrupted edits." : "Studio stopped during this run. Saved output is preserved; Resume continues the interrupted stage.";
+      const interrupted = [...w.stages, ...w.recoveries ?? []].find(s => s.status === "running");
+      if (interrupted && !writeKinds.has(interrupted.kind) && await this.sourceHash(w, await this.store.projectManifest(await this.output(w))) !== w.sourceHash) {
+        w.integrityFailure = true; w.error = "Interrupted read-only stage modified source.";
+      }
+      for (const s of [...w.stages, ...w.recoveries ?? []]) {
+        if (s.status !== "running") continue;
+        s.status = "stopped"; Object.assign(s.attempts.at(-1)!, { status: "stopped", finishedAt: stamp() });
+      }
+      try { await this.assertReferences(w); await this.checkpoint(w); }
+      catch (e) { w.integrityFailure = true; w.error = (e as Error).message; }
+      await this.persist(w);
+    }
+  }
+  private async recoverDraft(w: Workflow) {
+    const dir = this.dir(w.id);
+    let transaction: { prior: Store["state"] } | undefined;
+    try { transaction = await this.store.load(`${dir}/accepting.json`); }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
     if (transaction) {
-      if (this.active.status !== "accepted") {
-        await this.replace(this.store.codeDir, await this.store.projectManifest(this.store.codeDir), await this.base(this.active));
+      if (w.status !== "accepted") {
+        await this.replace(this.store.codeDir, await this.store.projectManifest(this.store.codeDir), await this.base(w));
         this.store.state = transaction.prior; await this.store.saveState();
-        this.active.status = "review"; this.active.error = this.active.acceptancePolicy==="automatic" ? "Interrupted application rolled back. Retry applying changes when ready." : "Interrupted acceptance rolled back; review and accept again.";
-        await this.persist(this.active);
+        w.status = "review"; w.error = w.acceptancePolicy === "automatic" ? "Interrupted application rolled back. Retry applying changes when ready." : "Interrupted acceptance rolled back; review and accept again.";
+        await this.persist(w);
       }
-      await fs.rm(await checkedPath(this.store.dataDir, `${this.dir(id)}/accepting.json`));
+      await fs.rm(await checkedPath(this.store.dataDir, `${dir}/accepting.json`));
     }
-    const restoration=await this.store.load<{prior:Store["state"]}>(`${this.dir(id)}/restoring.json`).catch(e=>{if(e.code==="ENOENT")return null;throw e;});
-    if(restoration){
-      if(!this.active.rolledBack){
-        const result=decode(await this.store.load<Record<string,string>>(`${this.dir(id)}/checkpoints/${this.active.sourceHash}.json`));
-        if(manifestHash(result)!==this.active.sourceHash)throw new AppError("Rollback checkpoint is damaged.",409);
-        await this.replace(this.store.codeDir,await this.store.projectManifest(this.store.codeDir),result);
-        this.store.state=restoration.prior;await this.store.saveState();
+    const restoration = await this.store.load<{ prior: Store["state"] }>(`${dir}/restoring.json`).catch(e => { if (e.code === "ENOENT") return null; throw e; });
+    if (restoration) {
+      if (!w.rolledBack) {
+        const result = decode(await this.store.load<Record<string, string>>(`${dir}/checkpoints/${w.sourceHash}.json`));
+        if (manifestHash(result) !== w.sourceHash) throw new AppError("Rollback checkpoint is damaged.", 409);
+        await this.replace(this.store.codeDir, await this.store.projectManifest(this.store.codeDir), result);
+        this.store.state = restoration.prior; await this.store.saveState();
       }
-      await fs.rm(await checkedPath(this.store.dataDir,`${this.dir(id)}/restoring.json`));
-    }
-    this.active.applying=false;
-    if (this.active.status === "running") {
-      this.active.status = "paused";
-      this.active.error = "Studio stopped during this run. Saved output is preserved; Resume continues the interrupted stage.";
-      const interrupted = [...this.active.stages, ...this.active.recoveries ?? []].find(s => s.status === "running");
-      if (interrupted && !writeKinds.has(interrupted.kind) && manifestHash(await this.store.projectManifest(await this.output(this.active))) !== this.active.sourceHash) {
-        this.active.integrityFailure = true; this.active.error = "Interrupted read-only stage modified source.";
-      }
-      for (const s of [...this.active.stages, ...this.active.recoveries ?? []]) if (s.status === "running") { s.status = "stopped"; Object.assign(s.attempts.at(-1)!, { status: "stopped", finishedAt: stamp() }); }
-      try { await this.assertReferences(this.active); await this.checkpoint(this.active); }
-      catch (e) { this.active.integrityFailure = true; this.active.error = (e as Error).message; }
-      await this.persist(this.active);
+      await fs.rm(await checkedPath(this.store.dataDir, `${dir}/restoring.json`));
     }
   }
   async get(id: string) {
@@ -121,8 +136,8 @@ export class Workflows {
     return this.store.load<Workflow>(`${this.dir(id)}/workflow.json`);
   }
   view(w: Workflow): WorkflowView {
-    const { snapshot, referenceHashes, ...view } = w;
-    return { ...view, snapshotHash: snapshot.hash, references: Object.keys(referenceHashes) };
+    const { snapshot, referenceHashes, git, ...view } = w;
+    return { ...view, ...(git && { direct: true, commit: git.commit }), snapshotHash: snapshot.hash, references: Object.keys(referenceHashes) };
   }
   async list(): Promise<WorkflowInfo[]> {
     const dir = await checkedPath(this.store.dataDir, "workflows");
@@ -130,7 +145,7 @@ export class Workflows {
     const result: WorkflowInfo[] = [];
     for (const id of entries.filter(id => z.string().uuid().safeParse(id).success)) {
       let w: Workflow; try { w = await this.get(id); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw e; }
-      result.push({ id, createdAt: w.createdAt, updatedAt: w.updatedAt, status: w.status, error: w.error, cancelled:w.cancelled,rolledBack:w.rolledBack,applying:w.applying,acceptancePolicy:w.acceptancePolicy,
+      result.push({ id, createdAt: w.createdAt, updatedAt: w.updatedAt, status: w.status, error: w.error, cancelled:w.cancelled,rolledBack:w.rolledBack,applying:w.applying,acceptancePolicy:w.acceptancePolicy, direct: !!w.git,
         completed: w.stages.filter(s => ["completed", "skipped"].includes(s.status)).length, total: w.stages.length });
     }
     return result.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -139,16 +154,40 @@ export class Workflows {
   private current(id: string) {
     this.idle(); if (this.active?.id !== id) throw new AppError("Only the active workflow can be changed.", 409); return this.active;
   }
+  private async appliedGitCommit(hash: string) {
+    const saved = this.store.state.appliedGitCommit;
+    if (saved !== undefined) return saved;
+    // Runs created before the state stored a Git commit still have it in history.
+    if (this.active?.status === "accepted" && this.active.snapshot.hash === hash)
+      return this.active.git?.commit ?? null;
+    const revision = this.store.state.revisions?.at(-1);
+    if (revision?.hash !== hash) return null;
+    const workflow = await this.get(revision.workflowId).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    return workflow?.status === "accepted" ? workflow.git?.commit ?? null : null;
+  }
   async create(options: { fullSpec: boolean; source: "project" | "saved-draft"; acceptancePolicy?: "automatic" | "manual" }) {
     options={...options,acceptancePolicy:options.acceptancePolicy??"automatic"};
     this.idle();
     if (this.active && !["accepted", "dismissed"].includes(this.active.status)) throw new AppError("Resume, accept or dismiss the existing workflow first.", 409);
     const available = await this.agent.status(this.store.settings); if (!available.available) throw new AppError(available.error!, 503);
     const snapshot = await this.store.snapshot();
-    const before = options.fullSpec ? null : await this.store.appliedSnapshot();
+    const runtimePlatform = hostPlatform(), launch = launcher(runtimePlatform);
+    const direct = this.store.layout === "folder" && options.source === "project" &&
+      options.acceptancePolicy === "automatic" && (this.store.settings.provider ?? "codex") === "codex";
+    const base = await this.store.projectManifest(this.store.codeDir);
+    const git = direct ? await this.git().begin(base, launch) : undefined;
+    const baselineHash = this.store.state.appliedSnapshotHash;
+    let branchBaseline = baselineHash;
+    if (git && branchBaseline) {
+      const appliedCommit = await this.appliedGitCommit(branchBaseline);
+      if (!appliedCommit || !await this.git().containsCommit(git.base, appliedCommit)) branchBaseline = null;
+    }
+    const before = options.fullSpec ? null : await this.store.appliedSnapshot(branchBaseline);
     const diff = definitionDiff(before, snapshot);
     if (!diff.changes.length) throw new AppError("No definition changes. Choose Review full specification to check existing code against all documents.", 409);
-    const base = await this.store.projectManifest(this.store.codeDir);
     let initial = base;
     if (options.source === "saved-draft") {
       if (!this.store.state.checkpoint) throw new AppError("No saved earlier draft.", 409);
@@ -156,25 +195,26 @@ export class Workflows {
       if (manifestHash(base) !== saved.info.baseHash) throw new AppError("The earlier draft's baseline no longer matches the project source.", 409);
       initial = saved.result;
     }
-    const runtimePlatform = hostPlatform(), launch = launcher(runtimePlatform);
-    if (!Object.hasOwn(initial, launch.filename)) initial = {...initial, [launch.filename]:Buffer.from(launch.stub)};
+    if (!git && !Object.hasOwn(initial, launch.filename)) initial = {...initial, [launch.filename]:Buffer.from(launch.stub)};
     const id = randomUUID(), sections = sectionsForDiff(snapshot, before, diff).filter(s => hasSectionContent(snapshot, s.id) || hasSectionContent(before, s.id));
-    const singleSectionUpdate = !!this.store.state.appliedSnapshotHash && sections.length === 1
+    const singleSectionUpdate = !!branchBaseline && sections.length === 1
         && diff.changes.every(change => change.sectionId === sections[0].id);
-    const selection = selectPipeline(before,snapshot,diff,sections,!!this.store.state.appliedSnapshotHash,options.fullSpec);
-    const w: Workflow = { acceptancePolicy:options.acceptancePolicy??"manual", ...(options.acceptancePolicy==="automatic"?{pipelineMode:selection.mode,diffStats:selection.stats}:{}), runtimePlatform, workspaceRoot: this.store.root, version: 1, executionMode: "prompt", validationPolicyVersion: 1, runtimePolicyVersion: 1, id, createdAt: stamp(), updatedAt: stamp(), status: "ready", snapshot,
-      baselineHash: this.store.state.appliedSnapshotHash, baseSourceHash: manifestHash(base), sourceHash: manifestHash(initial), source: options.source,
+    const selection = selectPipeline(before,snapshot,diff,sections,!!branchBaseline,options.fullSpec);
+    const w: Workflow = { git, acceptancePolicy:options.acceptancePolicy??"manual", ...(options.acceptancePolicy==="automatic"?{pipelineMode:selection.mode,diffStats:selection.stats}:{}), runtimePlatform, workspaceRoot: this.store.root, version: 1, executionMode: "prompt", validationPolicyVersion: 1, runtimePolicyVersion: 1, id, createdAt: stamp(), updatedAt: stamp(), status: "ready", snapshot,
+      baselineHash, baseSourceHash: manifestHash(base), sourceHash: manifestHash(initial), source: options.source,
       settings: { ...this.store.settings }, decisionContext: await decisionContext(this.store, snapshot), sections, stages: options.acceptancePolicy==="automatic" ? selection.stages : fixedStages(sections, !singleSectionUpdate), sessions: {}, changedFiles: changes(base, initial), referenceHashes: {}, replies: [] };
     const root = await this.root(w); await fs.mkdir(root, { recursive: true });
-    await copyManifest(initial, await this.output(w));
-    // A real project root prevents inheritance of Studio's own AGENTS.md.
-    // Initialize the empty repository structure without requiring a Git install.
-    await fs.mkdir(path.join(root, ".git", "objects"), {recursive:true});
-    await fs.mkdir(path.join(root, ".git", "refs", "heads"), {recursive:true});
-    await fs.writeFile(path.join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
-    await fs.writeFile(path.join(root, ".git", "config"), "[core]\nrepositoryformatversion = 0\nbare = false\n");
-    const refs = workspaceReferences(snapshot, runtimePlatform);
-    if (before) for (const [name, text] of workspaceReferences(before, runtimePlatform)) refs.set(`before/${name}`, text);
+    if (!git) {
+      await copyManifest(initial, await this.output(w));
+      // A real project root prevents inheritance of Studio's own AGENTS.md.
+      await fs.mkdir(path.join(root, ".git", "objects"), {recursive:true});
+      await fs.mkdir(path.join(root, ".git", "refs", "heads"), {recursive:true});
+      await fs.writeFile(path.join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+      await fs.writeFile(path.join(root, ".git", "config"), "[core]\nrepositoryformatversion = 0\nbare = false\n");
+    }
+    const decisionPath = git ? this.decisionPath(w) : undefined;
+    const refs = workspaceReferences(snapshot, runtimePlatform, decisionPath);
+    if (before) for (const [name, text] of workspaceReferences(before, runtimePlatform, decisionPath)) refs.set(`before/${name}`, text);
     refs.set("changes/index.json", JSON.stringify({ baseSnapshotHash: diff.baseSnapshotHash, snapshotHash: snapshot.hash,
       changes: diff.changes.map((c, i) => ({ ...c, diff: undefined, patch: `changes/patch-${i}.diff` })), sections }, null, 2));
     for (const [i, change] of diff.changes.entries()) refs.set(`changes/patch-${i}.diff`, change.diff);
@@ -187,7 +227,7 @@ export class Workflows {
     }
     // Freeze prompt templates with the run, so retries are reproducible after app updates.
     await this.freezePrompts(w, root);
-    await atomicWrite(this.store.dataDir, `${this.dir(id)}/base.json`, JSON.stringify(encode(base)));
+    if (!git) await atomicWrite(this.store.dataDir, `${this.dir(id)}/base.json`, JSON.stringify(encode(base)));
     await atomicWrite(this.store.dataDir, `${this.dir(id)}/prior-state.json`,JSON.stringify(this.store.state));
     await this.checkpoint(w); await this.persist(w);
     await atomicWrite(this.store.dataDir, "workflow-active.json", JSON.stringify({ id })); this.active = w;
@@ -201,9 +241,18 @@ export class Workflows {
   }
   private async checkpoint(w: Workflow) {
     const result = await this.store.projectManifest(await this.output(w));
+    if (w.git) {
+      const git = this.git();
+      await git.assertHead(w.git, w.git.base);
+      w.sourceHash = await git.fingerprint(result); w.changedFiles = await git.changes(w.git, result);
+      return result;
+    }
     w.sourceHash = manifestHash(result); w.changedFiles = changes(await this.base(w), result);
     await atomicWrite(this.store.dataDir, `${this.dir(w.id)}/checkpoints/${w.sourceHash}.json`, JSON.stringify(encode(result)));
     return result;
+  }
+  private async sourceHash(w: Workflow, files: Manifest) {
+    return w.git ? this.git().fingerprint(files) : manifestHash(files);
   }
   private async assertReferences(w: Workflow) {
     const root = await this.root(w);
@@ -261,7 +310,7 @@ export class Workflows {
   private async collectDecisions(w: Workflow, s: WorkflowStage, signal: AbortSignal) {
     let decisions;
     try {
-      decisions = z.array(AIDecisionSchema).max(8).parse(JSON.parse((await readSafe(await this.output(w), ".studio/decisions.json")).toString()));
+      decisions = z.array(AIDecisionSchema).max(8).parse(JSON.parse((await readSafe(await this.output(w), this.decisionPath(w))).toString()));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") appendLog(s.attempts.at(-1)!.logs, `AI decisions were not imported: ${(e as Error).message}`);
       return;
@@ -271,10 +320,11 @@ export class Workflows {
   }
   async resume(id: string, message = "", fresh = false) {
     const w = this.current(id);
-    if (!["paused", "blocked", "failed"].includes(w.status) || w.integrityFailure) throw new AppError("This workflow cannot be resumed.", 409);
+    if (!["paused", "blocked", "failed"].includes(w.status) || w.integrityFailure || w.cancellationRequested) throw new AppError("This workflow cannot be resumed.", 409);
     await this.assertReferences(w);
-    if (manifestHash(await this.store.projectManifest(await this.output(w))) !== w.sourceHash) throw new AppError("Draft changed outside this run. Saved checkpoints are retained.", 409);
-    if (manifestHash(await this.store.projectManifest(this.store.codeDir)) !== w.baseSourceHash) throw new AppError("Project source changed since this run began.", 409);
+    if (await this.sourceHash(w, await this.store.projectManifest(await this.output(w))) !== w.sourceHash) throw new AppError(w.git ? "The working tree changed outside this run." : "Draft changed outside this run. Saved checkpoints are retained.", 409);
+    if (w.git) await this.git().assertHead(w.git, w.git.base);
+    else if (manifestHash(await this.store.projectManifest(this.store.codeDir)) !== w.baseSourceHash) throw new AppError("Project source changed since this run began.", 409);
     const savedPlatform = w.runtimePlatform ?? "macos";
     if ((savedPlatform === "windows") !== (hostPlatform() === "windows"))
       throw new AppError("This draft targets another operating system. Resume it on that platform, or dismiss it and create a new run for this platform.", 409);
@@ -296,6 +346,7 @@ export class Workflows {
     const w=this.current(id);
     if(w.status!=="accepted"||w.rolledBack)throw new AppError("Only the latest applied run can be restored.",409);
     await this.mutateDefinitions(async()=>{
+      if (w.git) return this.restoreGit(w);
       if(manifestHash(await this.store.projectManifest(this.store.codeDir))!==w.sourceHash||this.store.state.appliedSnapshotHash!==w.snapshot.hash)throw new AppError("Project changed after this run. Restore would overwrite newer work.",409);
       const previous=await this.store.load<Store["state"]>(`${this.dir(id)}/prior-state.json`);
       const prior={...this.store.state},result=await this.store.projectManifest(this.store.codeDir),base=await this.base(w);
@@ -314,19 +365,44 @@ export class Workflows {
   async cancel(id:string) {
     const w=this.active;
     if(!w||w.id!==id)throw new AppError("Only the active run can be cancelled.",409);
-    if(w.applying||w.status==="accepted")throw new AppError("Changes are already applying or applied. Cancel is no longer available.",409);
-    w.cancellationRequested=true;await this.persist(w);
-    await this.stop();
-    await this.discardCancelled(w);
+    if(w.applying||["accepted", "dismissed"].includes(w.status))throw new AppError("This run is applying or closed. Cancel is no longer available.",409);
+    w.cancellationRequested = true; w.cancellationFailed = false; await this.persist(w);
+    try {
+      await this.stop();
+      await this.discardCancelled(w);
+    } catch (error) {
+      await this.saveCancellationFailure(w, error); throw error;
+    }
+  }
+  private refusedGitCancellation(w: Workflow) {
+    return !!w.git && !!w.cancellationRequested && (w.cancellationFailed ?? w.status === "failed");
+  }
+  private async saveCancellationFailure(w: Workflow, error: unknown) {
+    w.cancellationFailed = true; w.status = "failed"; w.error = (error as Error).message;
+    await this.persist(w);
   }
   private async discardCancelled(w:Workflow) {
-    await fs.rm(await this.output(w),{recursive:true,force:true});
-    await fs.rm(await checkedPath(this.store.dataDir,`${this.dir(w.id)}/checkpoints`),{recursive:true,force:true});
+    if (w.git) {
+      await this.git().cancel(w.git);
+      await fs.rm(await checkedPath(this.store.codeDir, this.decisionPath(w)), { force: true });
+    } else {
+      await fs.rm(await this.output(w),{recursive:true,force:true});
+      await fs.rm(await checkedPath(this.store.dataDir,`${this.dir(w.id)}/checkpoints`),{recursive:true,force:true});
+    }
     w.decisions=[];w.cancelled=true;w.status="dismissed";w.error=undefined;w.sessions={};await this.persist(w);
   }
   async stop() { this.controller?.abort(new Error("Stopped by user.")); await this.job; }
   async waitForIdle() { await this.job; }
-  async dismiss(id: string) { const w = this.current(id); if (["accepted", "dismissed"].includes(w.status)) throw new AppError("Workflow already closed.", 409); w.status = "dismissed"; await this.persist(w); }
+  async dismiss(id: string) {
+    const w = this.current(id);
+    if (["accepted", "dismissed"].includes(w.status)) throw new AppError("Workflow already closed.", 409);
+    if (w.git) {
+      if (!this.refusedGitCancellation(w)) throw new AppError("Cancel the run to restore the starting commit.", 409);
+      w.cancellationRequested = false; delete w.cancellationFailed;
+      w.decisions = []; w.sessions = {};
+    }
+    w.status = "dismissed"; await this.persist(w);
+  }
   private async freezePrompts(w: Workflow, root: string) {
     const names = new Set(w.stages.flatMap(s => s.kind === "section"
         ? [s.promptTemplate??"section", s.focusTemplate??`section-${sectionFocus(w.sections.find(section => section.id === s.sectionId)?.slug)}`]
@@ -347,12 +423,14 @@ export class Workflows {
       template = template.replaceAll("{focus}", focus);
     }
     return template.replaceAll("{project}", JSON.stringify(await this.output(w)))
-            .replaceAll("{diffs}", JSON.stringify(path.join(root, "changes/index.json")))
-            .replaceAll("{section}", JSON.stringify(section?.name ?? ""))
-            .replaceAll("{sectionDiff}", JSON.stringify(path.join(root, `changes/section-${section?.id}.json`)))
-        + `\nRead ../${w.archivedStages?.length ? "prompts/project-guidance.md" : "AGENTS.md"} and ../results/context.json for project guidance and user notes. Work only inside the project directory.\n`
-        + "For local website inspection, use Studio Chromium via the STUDIO_BROWSER_CLIENT environment variable. Read STUDIO_BROWSER_GUIDE for commands; this avoids launching Chromium inside the coding sandbox.\n"
-        + (w.archivedStages?.length ? "This run now uses one implementation prompt per step; this supersedes frozen instructions requiring analysis reports, JSON responses, review gates or recovery agents. Continue from the existing code.\n" : "");
+      .replaceAll("{diffs}", JSON.stringify(path.join(root, "changes/index.json")))
+      .replaceAll("{section}", JSON.stringify(section?.name ?? ""))
+      .replaceAll("{sectionDiff}", JSON.stringify(path.join(root, `changes/section-${section?.id}.json`)))
+      + (w.git
+        ? `\nRead ${JSON.stringify(path.join(root, "AGENTS.md"))} and ${JSON.stringify(path.join(root, "results/context.json"))} for frozen project guidance and user notes.\n`
+        : `\nRead ../${w.archivedStages?.length ? "prompts/project-guidance.md" : "AGENTS.md"} and ../results/context.json for project guidance and user notes. Work only inside the project directory.\n`)
+      + "For local website inspection, use Studio Chromium via the STUDIO_BROWSER_CLIENT environment variable. Read STUDIO_BROWSER_GUIDE for commands; this avoids launching Chromium inside the coding sandbox.\n"
+      + (w.archivedStages?.length ? "This run now uses one implementation prompt per step; this supersedes frozen instructions requiring analysis reports, JSON responses, review gates or recovery agents. Continue from the existing code.\n" : "");
   }
   private async execute(w: Workflow, signal: AbortSignal) {
     w.status = "running"; delete w.error; await this.persist(w);
@@ -364,8 +442,9 @@ export class Workflows {
         if (s.kind === "start") { s.status = "skipped"; await this.persist(w); continue; }
         await this.assertReferences(w);
         const root = await this.root(w), output = await this.output(w);
-        const before = await this.store.projectManifest(output), beforeHash = manifestHash(before);
-        if (beforeHash !== w.sourceHash) throw new AppError("Draft source changed between stages.", 409);
+        if (w.git) await this.git().assertHead(w.git, w.git.base);
+        const before = await this.store.projectManifest(output), beforeHash = await this.sourceHash(w, before);
+        if (beforeHash !== w.sourceHash) throw new AppError("Source changed between stages.", 409);
         const attempt = { number: s.attempts.length + 1, status: "running" as const, startedAt: stamp(), prompt: await this.prompt(w, s), logs: [] as string[] };
         s.attempts.push(attempt); s.status = "running"; await this.persist(w);
         const a = s.attempts.at(-1)!;
@@ -389,7 +468,7 @@ export class Workflows {
             let prompt = a.prompt;
             for (let round = 0; ; round++) {
               a.output = await this.agent.run({
-                cwd: output, prompt, writable: writeKinds.has(s.kind),
+                cwd: output, prompt, writable: writeKinds.has(s.kind), directGit: !!w.git,
                 sessionId: w.sessions[s.sessionKey],
                 settings: w.settings, resultFile: path.join(controls, "response.txt"), signal, onEvent,
                 onSession: id => { a.sessionId = id; w.sessions[s.sessionKey] = id; },
@@ -405,7 +484,7 @@ export class Workflows {
           await atomicWrite(root, `results/${s.id}.json`, JSON.stringify(a.output, null, 2));
           signal.throwIfAborted();
           await this.assertReferences(w);
-          if (!writeKinds.has(s.kind) && manifestHash(await this.store.projectManifest(output)) !== beforeHash) { w.integrityFailure = true; throw new Error("A read-only stage modified source. The result cannot advance."); }
+          if (!writeKinds.has(s.kind) && await this.sourceHash(w, await this.store.projectManifest(output)) !== beforeHash) { w.integrityFailure = true; throw new Error("A read-only stage modified source. The result cannot advance."); }
           if (a.output?.decisions?.length) {
             a.output.decisions = await this.recordDecisions(w, a.output.decisions, signal);
             await atomicWrite(root, `results/${s.id}.json`, JSON.stringify(a.output, null, 2));
@@ -424,7 +503,7 @@ export class Workflows {
           a.status = s.status = signal.aborted ? "stopped" : "failed";
           try {
             await this.assertReferences(w);
-            if (!writeKinds.has(s.kind) && manifestHash(await this.store.projectManifest(output)) !== beforeHash) { w.integrityFailure = true; a.error = "Read-only stage modified source."; }
+            if (!writeKinds.has(s.kind) && await this.sourceHash(w, await this.store.projectManifest(output)) !== beforeHash) { w.integrityFailure = true; a.error = "Read-only stage modified source."; }
             await this.checkpoint(w);
           } catch (integrity) { w.integrityFailure = true; a.error = (integrity as Error).message; }
           throw new Error(a.error);
@@ -468,7 +547,8 @@ export class Workflows {
     if (w.status !== "review" || w.integrityFailure) throw new AppError("Finish the implementation steps before accepting this draft.", 409);
     await this.assertReferences(w);
     const result = await this.store.projectManifest(await this.output(w));
-    if (manifestHash(result) !== w.sourceHash) throw new AppError("Draft changed since the last completed step.", 409);
+    if (await this.sourceHash(w, result) !== w.sourceHash) throw new AppError("Source changed since the last completed step.", 409);
+    if (w.git) return this.commitGit(w, result);
     const base = await this.base(w);
     if (manifestHash(await this.store.projectManifest(this.store.codeDir)) !== w.baseSourceHash || this.store.state.appliedSnapshotHash !== w.baselineHash) throw new AppError("Project or applied baseline changed since this run. Nothing imported.", 409);
     const prior = { ...this.store.state };
@@ -476,25 +556,7 @@ export class Workflows {
     await atomicWrite(this.store.dataDir, journal, JSON.stringify({ prior }));
     try {
       await this.replace(this.store.codeDir, base, result);
-      await this.store.saveAppliedSnapshot(w.snapshot);
-      // Which sections did this version change? Best effort: if the previous
-      // snapshot can't be loaded, leave it undefined and the UI shows the
-      // version under every section. Must never block applying changes.
-      let sectionIds: string[] | undefined;
-      try {
-        const before = await this.store.appliedSnapshot(w.baselineHash);
-        sectionIds = [...new Set(definitionDiff(before, w.snapshot).changes
-            .map(c => c.sectionId).filter((s): s is string => !!s))];
-      } catch(e) {
-        // previous snapshot missing: leave sectionIds undefined
-        console.warn("Could not compute sectionIds for revision:", (e as Error).message);
-      }
-      const history = prior.revisions ?? [];
-      const revisions = history.at(-1)?.hash === w.snapshot.hash
-          ? history
-          : [...history, { n: (history.at(-1)?.n ?? 0) + 1, hash: w.snapshot.hash, workflowId: id, appliedAt: stamp(), sectionIds }];
-      this.store.state = { ...prior, appliedSnapshotHash: w.snapshot.hash, revisions, implementationPending: false };
-      await this.store.saveState();
+      await this.saveAppliedRevision(w);
       w.status = "accepted"; await this.persist(w);
     } catch (e) {
       this.store.state = prior; w.status = "review";
@@ -503,11 +565,83 @@ export class Workflows {
       await fs.rm(await checkedPath(this.store.dataDir, journal)); throw e;
     }
     await fs.rm(await checkedPath(this.store.dataDir, journal));
-    if(w.acceptancePolicy==="automatic"&&w.decisions?.length){
-      try {await saveAIDecisions(this.store,w.decisions);} catch(error){w.error=`Changes applied, but decision notes could not be saved: ${(error as Error).message}`;await this.persist(w);}
+    await this.publishDecisions(w);
+  }
+  private async saveAppliedRevision(w: Workflow) {
+    await this.store.saveAppliedSnapshot(w.snapshot);
+    const history = this.store.state.revisions ?? [];
+    const last = history.at(-1);
+    let revisions = history;
+    if (last?.hash !== w.snapshot.hash) {
+      // Older baselines may lack a snapshot. In that case the UI shows the
+      // revision under every section.
+      let sectionIds: string[] | undefined;
+      try {
+        const before = await this.store.appliedSnapshot(w.baselineHash);
+        sectionIds = [...new Set(definitionDiff(before, w.snapshot).changes
+          .map(change => change.sectionId).filter((id): id is string => !!id))];
+      } catch (error) {
+        console.warn("Could not compute sectionIds for revision:", (error as Error).message);
+      }
+      revisions = [...history, { n: (last?.n ?? 0) + 1, hash: w.snapshot.hash, workflowId: w.id, appliedAt: stamp(), sectionIds }];
+    }
+    this.store.state = { ...this.store.state, appliedSnapshotHash: w.snapshot.hash, appliedGitCommit: w.git?.commit ?? null, revisions, implementationPending: false };
+    await this.store.saveState();
+  }
+  private async publishDecisions(w: Workflow) {
+    if (w.acceptancePolicy === "automatic" && w.decisions?.length) {
+      try { await saveAIDecisions(this.store, w.decisions); }
+      catch (error) { w.error = `Changes applied, but decision notes could not be saved: ${(error as Error).message}`; await this.persist(w); }
     }
   }
-
+  private async commitGit(w: Workflow, result: Manifest) {
+    const run = w.git!, git = this.git();
+    if (run.commit && await git.head(run) === run.commit) return this.finishGitCommit(w);
+    if (this.store.state.appliedSnapshotHash !== w.baselineHash)
+      throw new AppError("The applied specification baseline changed since this run began.", 409);
+    const subject = `open-template: Build ${w.snapshot.project.name.replace(/[\r\n]+/g, " ")}`;
+    const summaries = w.stages.map(stage => stage.attempts.at(-1)?.output?.summary).filter(Boolean).join("\n\n").slice(0, 2500);
+    const detail = `Run: ${w.id}\nSections: ${w.sections.map(section => section.name).join(", ").slice(0, 500)}\n\n${summaries}`.replace(/\0/g, "");
+    run.commit = await git.prepareCommit(run, result, subject, detail);
+    if (await this.sourceHash(w, await this.store.projectManifest(this.store.codeDir)) !== w.sourceHash)
+      throw new AppError("The working tree changed while recording the commit.", 409);
+    // Persist the exact object before publishing it so restart can recognize it.
+    await this.persist(w);
+    await git.publish(run, run.commit);
+    await this.finishGitCommit(w);
+  }
+  private async finishGitCommit(w: Workflow) {
+    await this.saveAppliedRevision(w);
+    w.status = "accepted"; delete w.error; await this.persist(w);
+    await this.publishDecisions(w);
+  }
+  private async restoreGit(w: Workflow) {
+    if (this.store.state.appliedSnapshotHash !== w.snapshot.hash)
+      throw new AppError("Specification baseline changed after this run. Restore would overwrite newer work.", 409);
+    const git = this.git(), run = w.git!;
+    run.restoreCommit = await git.prepareRestore(run);
+    await this.persist(w);
+    await git.restore(run);
+    await this.finishGitRestore(w);
+  }
+  private async finishGitRestore(w: Workflow) {
+    this.store.state = await this.store.load<Store["state"]>(`${this.dir(w.id)}/prior-state.json`);
+    await this.store.saveState();
+    w.rolledBack = true; w.status = "dismissed"; delete w.error; await this.persist(w);
+  }
+  private async recoverGit(w: Workflow) {
+    const run = w.git!;
+    if (!w.applying && (!run.commit || w.status === "accepted" || w.status === "dismissed") && (!run.restoreCommit || w.rolledBack)) return;
+    try {
+      const head = await this.git().head(run);
+      if (run.restoreCommit && head === run.restoreCommit) await this.finishGitRestore(w);
+      else if (run.commit && w.status !== "accepted" && head === run.commit) await this.finishGitCommit(w);
+      else if (w.applying && head === run.base) {
+        w.status = "review"; w.error = "The Git commit was interrupted. Retry committing the changes.";
+      }
+    } catch (error) { w.error = (error as Error).message; }
+    w.applying = false; await this.persist(w);
+  }
   private async replace(root: string, before: Manifest, after: Manifest) {
     for (const file of Object.keys(before)) if (!Object.hasOwn(after, file)) await fs.rm(await checkedPath(root, file, true), { force: true });
     // Remove empty ancestors to support file↔directory replacements.

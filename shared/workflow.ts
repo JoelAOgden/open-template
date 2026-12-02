@@ -54,11 +54,13 @@ export type WorkflowStage = {
 };
 export type SectionChange = { id: string; name: string; slug: string; removed: boolean; diffs: string[]; documents: string[]; skill: string };
 export type Workflow = {
+  git?: { branch: string; base: string; ignored: string[]; commit?: string; restoreCommit?: string };
   acceptancePolicy?: "automatic" | "manual";
   pipelineMode?: "first-project" | "single-section" | "small-update" | "multi-section";
   diffStats?: {version:1;added:number;deleted:number;imagesChanged:boolean};
   rolledBack?: boolean;
   cancellationRequested?: boolean;
+  cancellationFailed?: boolean;
   applying?: boolean;
   cancelled?: boolean;
   workspaceRoot?: string;
@@ -80,5 +82,5 @@ export type Workflow = {
   recoveryFingerprints?: string[];
   startup?: StartCheck; error?: string; integrityFailure?: boolean; replies: { text: string; createdAt: string }[];
 };
-export type WorkflowInfo = Pick<Workflow, "id" | "createdAt" | "updatedAt" | "status" | "error" | "cancelled" | "rolledBack" | "applying" | "acceptancePolicy"> & { completed: number; total: number };
-export type WorkflowView = Omit<Workflow, "snapshot" | "referenceHashes"> & { snapshotHash: string; references: string[] };
+export type WorkflowInfo = Pick<Workflow, "id" | "createdAt" | "updatedAt" | "status" | "error" | "cancelled" | "rolledBack" | "applying" | "acceptancePolicy"> & { direct?: boolean; completed: number; total: number };
+export type WorkflowView = Omit<Workflow, "snapshot" | "referenceHashes" | "git"> & { direct?: boolean; commit?: string; snapshotHash: string; references: string[] };

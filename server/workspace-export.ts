@@ -5,19 +5,19 @@ import type { Snapshot } from "../shared/model.js";
 import { atomicWrite, checkedPath } from "./files.js";
 
 // Exports are app-owned references, distinct from user-authored documents/skills.
-export function workspaceReferences(snapshot: Snapshot, platform: RuntimePlatform = hostPlatform()): Map<string, string> {
+export function workspaceReferences(snapshot: Snapshot, platform: RuntimePlatform = hostPlatform(), liveDecisionPath?: string): Map<string, string> {
   const files = new Map<string, string>();
   const sections = snapshot.project.sections.map(s => ({ id: s.id, name: s.displayName, slug: s.slug,
     skill: `.agents/skills/${s.slug}/SKILL.md`, documents: snapshot.project.documents.filter(d => d.sectionId === s.id).map(d => ({ id: d.id, title: d.title, path: `spec/${s.slug}/${d.id}.md` })) }));
   files.set("AGENTS.md", `# ${snapshot.project.name}
 
-Implement in output/ only. Specifications, skills and changes are read-only references. Read spec/index.json for the project definition and relevant section skills; changes/index.json lists this run's diffs. Preserve unrelated working behavior and explicit user choices.
+${liveDecisionPath ? "Implement in the current Git working tree. Use Git history to understand prior work where relevant. Leave staging, commits and Git branch changes to Studio. Treat the frozen references for this run as authoritative. Resolve spec/index.json, section skills and changes/index.json relative to the folder containing this guidance file." : "Implement in output/ only. Specifications, skills and changes are read-only references. Read spec/index.json for the project definition and relevant section skills; changes/index.json lists this run's diffs."} Preserve unrelated working behavior and explicit user choices.
 
 Plan and implement the current request yourself; no separate plan approval is needed. Architecture and Testing guide your technology and checks. Choose checks appropriate to the change; report limitations honestly. Give occasional one-sentence, plain-language progress updates about the work actually underway, especially when changing focus. Do not invent progress or narrate every command. Reply normally when finished. No separate analysis reports or verification stages are required.
 
 ${launcherGuidance(platform)} Web servers may print a local URL; other programs need no URL. Document prerequisites. Studio does not impose a launch test.
 
-Resolve ordinary product choices yourself. If a new product assumption needs recording, optionally write .studio/decisions.json in output/ as an array of {"key":"stable-key","choice":"short choice","reason":"short reason"}. The app saves these in AI decisions; do not edit definitions directly. Keep choices under 180 characters and reasons under 100, at most eight notes. Reuse existing keys from ../results/context.json; user edits and deletions take precedence.
+Resolve ordinary product choices yourself. If a new product assumption needs recording, optionally write ${liveDecisionPath ? liveDecisionPath + " in the working tree" : ".studio/decisions.json in output/"} as an array of {"key":"stable-key","choice":"short choice","reason":"short reason"}. The app saves these in AI decisions; do not edit definitions directly. Keep choices under 180 characters and reasons under 100, at most eight notes. Reuse existing keys from ${liveDecisionPath ? "the frozen results/context.json" : "../results/context.json"}; user edits and deletions take precedence.
 
 ## Sections
 ${sections.map(s => `- ${s.name}: ${s.skill}; documents listed in spec/index.json`).join("\n")}

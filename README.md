@@ -37,6 +37,18 @@ Setup downloads the provider CLI tools. Choose a provider in Settings and sign i
 
 For browser development, run `npm run dev` and open http://127.0.0.1:4310.
 
+### Building with Codex and Git
+
+Install Git and open the repository root on a local branch. Start each Codex build with a clean working tree. On the first build in a new project, open-template initializes Git locally. For an existing folder without Git, initialize the repository and commit its source before building.
+
+Codex edits the selected working tree and can read its Git history. Each successful run creates a local commit. Cancel stops the agent, restores the starting commit and removes new untracked source files. Keep external source edits out of the working tree until the run finishes or is cancelled. Restore previous version records a new commit that reverses the latest run. The app keeps Studio files out of its commits using the repository’s local Git exclusions. Commits stay on your machine.
+
+Build uses the full specification when the checked-out branch lacks the commit for the last applied specification. When Cancel refuses to reset a changed branch or commit, **Close run and keep Git changes** ends the run and leaves the specification pending for the next build.
+
+Saved draft runs, Gemini and Claude continue to use the draft workflow.
+
+### Writing specifications with AI
+
 Select a specification block to reveal **Ask AI**. Use a prompt to create or revise text, lists, tables, or images, then preview the result and choose **Use content** to save it. Adding an Image block offers **Upload image** or **Generate with AI**. Image generation is disabled when Claude is selected; the image controls explain how to switch providers or upload an image. Claude still supports text, lists, and tables. Image requests follow your prompt without imposing an image type. The selected provider must have an image-generation tool available; missing image-tool setup is reported without switching providers or using an extra API key. Requests use the provider and model selected in Settings with your existing CLI authentication. Cancel closes the prompt and stops an active request without replacing the block.
 
 ## Build and check
@@ -54,7 +66,7 @@ Build an installer with `npm run desktop:build` on the target OS and architectur
 
 ## GitHub releases
 
-Only updates to `release` trigger GitHub Actions. PRs and pushes to other branches do not run validation checks. Run the checks above locally before merging.
+GitHub Actions runs type checking, architecture checks, Node tests, the web build, and Chromium browser tests on macOS for pull requests. Pushes to `release` trigger installer builds and publication.
 
 Merge a PR into `release` to publish. The workflow automatically picks the next patch version above existing stable release tags and snapshot branches, using the version in `package.json` as a minimum. No manual version bump is needed.
 

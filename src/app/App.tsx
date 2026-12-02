@@ -174,7 +174,9 @@ Replace them to give the agent your requirements. Build anyway?`)) return;
   const unfinishedWorkflow = !!state?.workflow && !["accepted", "dismissed"].includes(state.workflow.status);
   const busy = acting || launching || importing || state?.busy === true;
   const displayedSaveStatus = importing ? "Importing…" : saveStatus;
-  const refreshKey = `${state?.run?.id}:${state?.run?.status}`;
+  const refreshKey = state?.workflow?.direct
+    ? `${state.workflow.id}:${state.workflow.status}:${state.workflow.sourceHash}`
+    : `${state?.run?.id}:${state?.run?.status}`;
   const showModal = (value: NonNullable<Modal>) => {
     setApplyNotice("");
     setNewName(value.type === "project" ? (state?.project.name ?? "") : "");
