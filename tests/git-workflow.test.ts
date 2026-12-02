@@ -54,6 +54,9 @@ test("Codex edits the live Git tree, can read its history and leaves one local c
   const saved = studio.workflows.active!;
   assert.equal(run.direct, true);
   assert.equal(saved.status, "accepted", saved.error);
+  assert.deepEqual(studio.store.state.revisions?.map(({ n, hash, workflowId }) => ({ n, hash, workflowId })), [
+    { n: 1, hash: saved.snapshot.hash, workflowId: run.id },
+  ]);
   assert.equal(await git("rev-parse", "HEAD^"), start);
   assert.equal(await git("show", "HEAD:app.txt"), "after");
   assert.equal(await git("show", "HEAD:AGENTS.md"), "Existing repository instructions");
@@ -71,6 +74,7 @@ test("Codex edits the live Git tree, can read its history and leaves one local c
   assert.equal(await git("show", "HEAD:retired.txt"), "remove");
   await assert.rejects(fs.access(path.join(root, "new.sh")));
   assert.equal(studio.store.state.appliedSnapshotHash, null);
+  assert.equal(studio.store.state.revisions?.length ?? 0, 0);
 });
 
 test("Cancel stops the live run, restores tracked files and removes new untracked files", async t => {
@@ -140,6 +144,7 @@ test("restart finalizes a published Git commit without creating a second commit"
   await reopened.init();
   assert.equal(reopened.workflows.active!.status, "accepted");
   assert.equal(reopened.store.state.appliedSnapshotHash, reopened.workflows.active!.snapshot.hash);
+  assert.equal(reopened.store.state.revisions?.length, 1);
   assert.equal(await git("rev-parse", "HEAD"), commit);
 });
 

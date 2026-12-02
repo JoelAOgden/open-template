@@ -180,7 +180,7 @@ export class Workflows {
     if (!git && !Object.hasOwn(initial, launch.filename)) initial = {...initial, [launch.filename]:Buffer.from(launch.stub)};
     const id = randomUUID(), sections = sectionsForDiff(snapshot, before, diff).filter(s => hasSectionContent(snapshot, s.id) || hasSectionContent(before, s.id));
     const singleSectionUpdate = !!this.store.state.appliedSnapshotHash && sections.length === 1
-      && diff.changes.every(change => change.sectionId === sections[0].id);
+        && diff.changes.every(change => change.sectionId === sections[0].id);
     const selection = selectPipeline(before,snapshot,diff,sections,!!this.store.state.appliedSnapshotHash,options.fullSpec);
     const w: Workflow = { git, acceptancePolicy:options.acceptancePolicy??"manual", ...(options.acceptancePolicy==="automatic"?{pipelineMode:selection.mode,diffStats:selection.stats}:{}), runtimePlatform, workspaceRoot: this.store.root, version: 1, executionMode: "prompt", validationPolicyVersion: 1, runtimePolicyVersion: 1, id, createdAt: stamp(), updatedAt: stamp(), status: "ready", snapshot,
       baselineHash: this.store.state.appliedSnapshotHash, baseSourceHash: manifestHash(base), sourceHash: manifestHash(initial), source: options.source,
@@ -370,8 +370,8 @@ export class Workflows {
   async dismiss(id: string) { const w = this.current(id); if (w.git || ["accepted", "dismissed"].includes(w.status)) throw new AppError(w.git ? "Cancel the run to restore the starting commit." : "Workflow already closed.", 409); w.status = "dismissed"; await this.persist(w); }
   private async freezePrompts(w: Workflow, root: string) {
     const names = new Set(w.stages.flatMap(s => s.kind === "section"
-      ? [s.promptTemplate??"section", s.focusTemplate??`section-${sectionFocus(w.sections.find(section => section.id === s.sectionId)?.slug)}`]
-      : [s.promptTemplate??s.kind]));
+        ? [s.promptTemplate??"section", s.focusTemplate??`section-${sectionFocus(w.sections.find(section => section.id === s.sectionId)?.slug)}`]
+        : [s.promptTemplate??s.kind]));
     for (const name of names) {
       const file = `prompts/${name}.md`;
       const text = await fs.readFile(fileURLToPath(new URL(file, import.meta.url)), "utf8");
@@ -414,21 +414,21 @@ export class Workflows {
         s.attempts.push(attempt); s.status = "running"; await this.persist(w);
         const a = s.attempts.at(-1)!;
         try {
-            await atomicWrite(root, "results/context.json", JSON.stringify({
-              replies: w.replies, decisions: w.decisions ?? [], existingDecisions: w.decisionContext ?? [],
-              previousUnfinishedWork: (w.archivedStages ?? []).filter(s => ["failed", "blocked"].includes(s.status) && s.attempts.at(-1)?.output)
+          await atomicWrite(root, "results/context.json", JSON.stringify({
+            replies: w.replies, decisions: w.decisions ?? [], existingDecisions: w.decisionContext ?? [],
+            previousUnfinishedWork: (w.archivedStages ?? []).filter(s => ["failed", "blocked"].includes(s.status) && s.attempts.at(-1)?.output)
                 .map(s => ({ step: s.title, response: `../results/${s.id}.json` })),
-            }, null, 2));
-            const controls = await checkedPath(this.store.dataDir, `${this.dir(w.id)}/calls/${s.id}-${a.number}`);
-            await fs.mkdir(controls, { recursive: true });
-            await atomicWrite(controls, "prompt.txt", a.prompt);
-            a.resumedSessionId = w.sessions[s.sessionKey];
-            let logging = Promise.resolve();
-            let logError: unknown;
-            const onEvent = (line: string) => {
-              appendLog(a.logs, line);
-              logging = logging.then(() => fs.appendFile(path.join(controls, "events.jsonl"), line + "\n")).catch(e => { logError = e; });
-            };
+          }, null, 2));
+          const controls = await checkedPath(this.store.dataDir, `${this.dir(w.id)}/calls/${s.id}-${a.number}`);
+          await fs.mkdir(controls, { recursive: true });
+          await atomicWrite(controls, "prompt.txt", a.prompt);
+          a.resumedSessionId = w.sessions[s.sessionKey];
+          let logging = Promise.resolve();
+          let logError: unknown;
+          const onEvent = (line: string) => {
+            appendLog(a.logs, line);
+            logging = logging.then(() => fs.appendFile(path.join(controls, "events.jsonl"), line + "\n")).catch(e => { logError = e; });
+          };
           try {
             let prompt = a.prompt;
             for (let round = 0; ; round++) {
@@ -445,8 +445,8 @@ export class Workflows {
               prompt = `These files exceed ${MAX_FILE_BYTES / 1024} KB and must be shrunk or removed: ${big.join(", ")}. Resize and compress images, update any references, then finish.`;
             }
           } finally { await logging; }
-            if (logError) throw logError;
-            await atomicWrite(root, `results/${s.id}.json`, JSON.stringify(a.output, null, 2));
+          if (logError) throw logError;
+          await atomicWrite(root, `results/${s.id}.json`, JSON.stringify(a.output, null, 2));
           signal.throwIfAborted();
           await this.assertReferences(w);
           if (!writeKinds.has(s.kind) && await this.sourceHash(w, await this.store.projectManifest(output)) !== beforeHash) { w.integrityFailure = true; throw new Error("A read-only stage modified source. The result cannot advance."); }
@@ -492,6 +492,7 @@ export class Workflows {
     if (!Object.hasOwn(w.referenceHashes, file) && !/^results\/(?:handoff|startup-check|[a-z0-9-]+)\.json$/.test(file)) throw new AppError("Reference file not found.", 404);
     return { path: file, text: (await readSafe(root, file, false, Infinity)).toString() };
   }
+
   async events(id: string, stageId: string, attempt: number, offset: number) {
     const w = await this.get(id), s = [...w.stages, ...w.archivedStages ?? [], ...w.recoveries ?? []].find(s => s.id === stageId);
     if (!s?.attempts.some(a => a.number === attempt)) throw new AppError("Attempt not found.", 404);
@@ -500,10 +501,12 @@ export class Workflows {
     try { const buffer = Buffer.alloc(64 * 1024); const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset); return { text: buffer.subarray(0, bytesRead).toString(), nextOffset: offset + bytesRead }; }
     finally { await handle.close(); }
   }
+
   async accept(id: string) {
     const w = this.current(id);
     await this.commit(w);
   }
+
   private async commit(w:Workflow) {
     const id=w.id;
     if (w.status !== "review" || w.integrityFailure) throw new AppError("Finish the implementation steps before accepting this draft.", 409);
@@ -518,9 +521,7 @@ export class Workflows {
     await atomicWrite(this.store.dataDir, journal, JSON.stringify({ prior }));
     try {
       await this.replace(this.store.codeDir, base, result);
-      await this.store.saveAppliedSnapshot(w.snapshot);
-      this.store.state = { ...prior, appliedSnapshotHash: w.snapshot.hash, implementationPending: false };
-      await this.store.saveState();
+      await this.saveAppliedRevision(w);
       w.status = "accepted"; await this.persist(w);
     } catch (e) {
       this.store.state = prior; w.status = "review";
@@ -530,6 +531,27 @@ export class Workflows {
     }
     await fs.rm(await checkedPath(this.store.dataDir, journal));
     await this.publishDecisions(w);
+  }
+  private async saveAppliedRevision(w: Workflow) {
+    await this.store.saveAppliedSnapshot(w.snapshot);
+    const history = this.store.state.revisions ?? [];
+    const last = history.at(-1);
+    let revisions = history;
+    if (last?.hash !== w.snapshot.hash) {
+      // Older baselines may lack a snapshot. In that case the UI shows the
+      // revision under every section.
+      let sectionIds: string[] | undefined;
+      try {
+        const before = await this.store.appliedSnapshot(w.baselineHash);
+        sectionIds = [...new Set(definitionDiff(before, w.snapshot).changes
+          .map(change => change.sectionId).filter((id): id is string => !!id))];
+      } catch (error) {
+        console.warn("Could not compute sectionIds for revision:", (error as Error).message);
+      }
+      revisions = [...history, { n: (last?.n ?? 0) + 1, hash: w.snapshot.hash, workflowId: w.id, appliedAt: stamp(), sectionIds }];
+    }
+    this.store.state = { ...this.store.state, appliedSnapshotHash: w.snapshot.hash, revisions, implementationPending: false };
+    await this.store.saveState();
   }
   private async publishDecisions(w: Workflow) {
     if (w.acceptancePolicy === "automatic" && w.decisions?.length) {
@@ -554,9 +576,7 @@ export class Workflows {
     await this.finishGitCommit(w);
   }
   private async finishGitCommit(w: Workflow) {
-    await this.store.saveAppliedSnapshot(w.snapshot);
-    this.store.state = { ...this.store.state, appliedSnapshotHash: w.snapshot.hash, implementationPending: false };
-    await this.store.saveState();
+    await this.saveAppliedRevision(w);
     w.status = "accepted"; delete w.error; await this.persist(w);
     await this.publishDecisions(w);
   }
