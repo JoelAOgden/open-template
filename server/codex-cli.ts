@@ -9,24 +9,30 @@ import { providerLabel, type Provider, type AgentSettings } from "../shared/agen
 import { StageOutputSchema, type StageOutput } from "../shared/workflow.js";
 import { terminateTree } from "./processes.js";
 import { cliEnvironment, resolveCli, cliInvocation } from "./cli-path.js";
-import { AppError, readSafe } from "./files.js";
+import { AppError, checkedPath, readSafe } from "./files.js";
 
-export type CodexCall = { cwd: string; prompt: string; writable: boolean; sessionId?: string; settings: AgentSettings; skipGitRepoCheck?: boolean; browser?: boolean;
+export type CodexCall = { cwd: string; prompt: string; writable: boolean; sessionId?: string; settings: AgentSettings; skipGitRepoCheck?: boolean; browser?: boolean; directGit?: boolean;
   schemaFile?: string; resultFile: string; signal: AbortSignal; onEvent: (line: string) => void; onSession: (id: string) => void };
 export interface CodingAgent {
   status(settings?: AgentSettings): Promise<{ available: boolean; version?: string; error?: string }>;
   run(call: CodexCall): Promise<StageOutput>;
 }
 export function codexArguments(call: CodexCall): string[] {
-  const args = ["--no-daemon", "-a", "never", "-c", `sandbox_mode=${JSON.stringify(call.writable ? "workspace-write" : "read-only")}`,
+  const sandbox = call.directGit && call.writable ? [
+    "-c", 'default_permissions="open-template-live"',
+    "-c", 'permissions.open-template-live={ extends=":workspace", network={enabled=true}, filesystem={ glob_scan_max_depth=3, ":slash_tmp"="deny", ":workspace_roots"={ ".project-studio"="read", "AGENTS.md"="read", "**/.env"="deny", "**/.env.*"="deny" } } }',
+    "-c", "features.hooks=false",
+  ] : ["-c", `sandbox_mode=${JSON.stringify(call.writable ? "workspace-write" : "read-only")}`,
     "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-    "-c", `sandbox_workspace_write.network_access=${call.writable}`, "-c", "web_search=\"disabled\"",
+    "-c", `sandbox_workspace_write.network_access=${call.writable}`];
+  const args = ["--no-daemon", "-a", "never", ...sandbox, "-c", "web_search=\"disabled\"",
     "-c", "features.shell_snapshot=false", "-c", "project_doc_max_bytes=65536"];
   if (call.settings.model) args.push("-m", call.settings.model);
   if (call.settings.reasoning) args.push("-c", `model_reasoning_effort=${JSON.stringify(call.settings.reasoning)}`);
   args.push("exec");
   if (call.sessionId) { z.string().uuid().parse(call.sessionId); args.push("resume", call.sessionId); }
   args.push("--ignore-user-config", "--ignore-rules", "--json");
+  if (call.directGit) args.push("--strict-config");
   if (call.skipGitRepoCheck) args.push("--skip-git-repo-check");
   if (call.schemaFile) args.push("--output-schema", call.schemaFile);
   args.push("-o", call.resultFile, "-");
@@ -87,7 +93,7 @@ export class CodexCLI implements CodingAgent {
     const env = cliEnvironment(this.provider);
     if (process.env.CODEX_HOME) env.CODEX_HOME = process.env.CODEX_HOME;
     // Tools use scratch space inside the sole writable code directory.
-    env.TMPDIR = path.join(call.cwd, ".studio-tmp");
+    env.TMPDIR = call.directGit ? await checkedPath(call.cwd, ".studio-tmp") : path.join(call.cwd, ".studio-tmp");
     await fs.mkdir(env.TMPDIR, { recursive: true });
     let browser: Awaited<ReturnType<typeof startBrowserBridge>> | undefined;
     if (call.writable && call.browser !== false) {

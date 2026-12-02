@@ -36,7 +36,12 @@ export function workshopState(w?: WorkflowView | null) {
     accepted: ['Changes are in', 'Your project has been updated.'],
     dismissed: ['Put aside for now', 'This draft is saved in your history.'],
   };
-  const [title, fallback] = w?.rolledBack ? ["Previous version restored", "Your specification edits are kept for the next run."] : w?.cancelled ? ["Run cancelled", "This run’s code changes were discarded. Your project is unchanged."] : w?.applying ? ["Applying changes", "Saving the completed changes to your project."] : w && ["review","failed"].includes(w.status) && w.acceptancePolicy === "automatic" && w.stages.every(s=>["completed","skipped"].includes(s.status)) ? ["Changes need attention", w.error ?? "Automatic application could not finish. Your draft is preserved."] : w ? content[w.status] : ['Let’s build something', 'Add your ideas to Specification, then choose Build app.'];
+  const [title, fallback] = w?.rolledBack ? ["Previous version restored", "Your specification edits are kept for the next run."]
+    : w?.cancelled ? ["Run cancelled", w.direct ? "The working tree was restored to the starting commit." : "This run’s code changes were discarded. Your project is unchanged."]
+    : w?.applying ? (w.direct ? ["Committing changes", "Recording the completed changes in local Git history."] : ["Applying changes", "Saving the completed changes to your project."])
+    : w && ["review", "failed"].includes(w.status) && w.acceptancePolicy === "automatic" && w.stages.every(s => ["completed", "skipped"].includes(s.status))
+      ? ["Changes need attention", w.error ?? (w.direct ? "The working tree changes are ready to commit." : "Automatic application could not finish. Your draft is preserved.")]
+      : w ? content[w.status] : ['Let’s build something', 'Add your ideas to Specification, then choose Build app.'];
   return {
     worker, running, title, bubble: update ?? fallback, hasUpdate: !!update,
     completed: w?.stages.filter(s => ['completed', 'skipped'].includes(s.status)).length ?? 0

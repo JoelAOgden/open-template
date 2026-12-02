@@ -32,6 +32,7 @@ test("workspace edits survive and pipeline changes apply automatically", async (
   await page.getByRole("tab", { name: "Pipeline", exact: true }).click();
   await expect(page.getByRole("region", { name: "App workshop" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Restore previous version", exact:true })).toBeVisible({timeout:30000});
+  await expect(page.getByText(/Local commit [a-f0-9]{8}/)).toBeVisible();
   await page.screenshot({path:"output/ui-refactor/pipeline.png",fullPage:true});
   await expect(page.getByRole("button", { name: "Accept changes" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Review changes",exact:true })).toHaveCount(0);

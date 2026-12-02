@@ -75,6 +75,9 @@ export class Studio {
     return this.store.saveSettings(settings);
   }
   async startProject(scriptHash: string) {
+    const run = this.workflows.active;
+    if (run?.git && !["accepted", "dismissed"].includes(run.status))
+      throw new AppError("Finish or cancel the current Git run before starting the project.", 409);
     if (this.busy || ["starting", "running", "stopping"].includes(this.runner.state.status))
       throw new AppError("The project is already running or stopping.", 409);
     const info = await this.runner.info();

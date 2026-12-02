@@ -1,0 +1,161 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { Store } from "../server/store.js";
+import { Studio } from "../server/studio.js";
+import { codexArguments, type CodexCall } from "../server/codex-cli.js";
+
+const exec = promisify(execFile);
+const options = { fullSpec: false, source: "project" as const };
+const completed = { status: "completed" as const, summary: "Implement the requested behavior", requirements: [], findings: [] };
+
+async function fixture(t: TestContext, run: (call: CodexCall) => Promise<void>, existing = true) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "studio-git-run-")));
+  const git = async (...args: string[]) => (await exec("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", ...args], { cwd: root })).stdout.trim();
+  const studio = new Studio(new Store(root, "folder"), {
+    async status() { return { available: true }; },
+    async run(call) { await run(call); call.signal.throwIfAborted(); return completed; },
+  });
+  t.after(async () => { await studio.close(); await fs.rm(root, { recursive: true, force: true }); });
+  if (existing) {
+    await git("init", "--initial-branch=main");
+    await fs.writeFile(path.join(root, ".gitignore"), "/cache/\n");
+    await fs.writeFile(path.join(root, "AGENTS.md"), "Existing repository instructions\n");
+    await fs.writeFile(path.join(root, "helper.sh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await fs.writeFile(path.join(root, "app.txt"), "before");
+    await fs.writeFile(path.join(root, "retired.txt"), "remove");
+    await git("add", "--", ".gitignore", "AGENTS.md", "helper.sh", "app.txt", "retired.txt");
+    await git("commit", "--no-gpg-sign", "-m", "Original project history");
+  }
+  await studio.init();
+  return { root, studio, git };
+}
+
+test("Codex edits the live Git tree, can read its history and leaves one local commit", async t => {
+  const { studio, root, git } = await fixture(t, async call => {
+    assert.equal(call.cwd, root);
+    assert.match(await git("log", "-1", "--format=%s"), /Original project history/);
+    assert.match(call.prompt, /frozen project guidance/);
+    const args = codexArguments(call).join(" ");
+    assert.match(args, /\.project-studio"="read"/);
+    assert.doesNotMatch(args, /sandbox_mode=/);
+    await fs.writeFile(path.join(root, "app.txt"), "after");
+    await fs.rm(path.join(root, "retired.txt"), { force: true });
+    await fs.writeFile(path.join(root, "new.sh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  });
+  const original = await fs.stat(path.join(root, "helper.sh"));
+  const start = await git("rev-parse", "HEAD");
+  const run = await studio.workflows.create(options);
+  await studio.workflows.waitForIdle();
+  const saved = studio.workflows.active!;
+  assert.equal(run.direct, true);
+  assert.equal(saved.status, "accepted", saved.error);
+  assert.equal(await git("rev-parse", "HEAD^"), start);
+  assert.equal(await git("show", "HEAD:app.txt"), "after");
+  assert.equal(await git("show", "HEAD:AGENTS.md"), "Existing repository instructions");
+  assert.match(await git("ls-tree", "HEAD", "new.sh"), process.platform === "win32" ? /100644/ : /100755/);
+  await assert.rejects(fs.access(path.join(root, "retired.txt")));
+  assert.match(await git("log", "-1", "--format=%B"), /Implement the requested behavior/);
+  assert.equal(await git("status", "--porcelain"), "");
+  const after = await fs.stat(path.join(root, "helper.sh"));
+  assert.equal(after.ino, original.ino);
+  assert.equal(after.mode, original.mode);
+  await assert.rejects(fs.access(path.join(studio.store.dataDir, "workflows", run.id, "project", "output")));
+  await studio.workflows.rollback(run.id);
+  assert.equal(await git("rev-parse", "HEAD^"), saved.git!.commit);
+  assert.equal(await git("show", "HEAD:app.txt"), "before");
+  assert.equal(await git("show", "HEAD:retired.txt"), "remove");
+  await assert.rejects(fs.access(path.join(root, "new.sh")));
+  assert.equal(studio.store.state.appliedSnapshotHash, null);
+});
+
+test("Cancel stops the live run, restores tracked files and removes new untracked files", async t => {
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const { studio, root, git } = await fixture(t, async call => {
+    await fs.writeFile(path.join(root, "app.txt"), "partial");
+    await fs.writeFile(path.join(root, "new.txt"), "uncommitted");
+    await fs.writeFile(path.join(root, ".gitignore"), "/generated/\n");
+    await fs.mkdir(path.join(root, "generated"));
+    await fs.writeFile(path.join(root, "generated", "temporary.txt"), "ignored during run");
+    await fs.writeFile(path.join(root, "cache", "addition.txt"), "new in a pre-existing ignored folder");
+    started();
+    await new Promise<void>(resolve => call.signal.addEventListener("abort", () => resolve(), { once: true }));
+  });
+  await fs.mkdir(path.join(root, "cache"));
+  await fs.writeFile(path.join(root, "cache", "keep.txt"), "pre-existing");
+  const start = await git("rev-parse", "HEAD");
+  const run = await studio.workflows.create(options);
+  await ready;
+  assert.equal(await fs.readFile(path.join(root, "app.txt"), "utf8"), "partial");
+  await studio.workflows.cancel(run.id);
+  assert.equal(studio.workflows.active!.cancelled, true);
+  assert.equal(await git("rev-parse", "HEAD"), start);
+  assert.equal(await fs.readFile(path.join(root, "app.txt"), "utf8"), "before");
+  await assert.rejects(fs.access(path.join(root, "new.txt")));
+  await assert.rejects(fs.access(path.join(root, "generated", "temporary.txt")));
+  assert.equal(await fs.readFile(path.join(root, "cache", "keep.txt"), "utf8"), "pre-existing");
+  assert.equal(await git("status", "--porcelain"), "");
+  assert.equal(studio.store.state.appliedSnapshotHash, null);
+});
+
+test("dirty source blocks direct editing before the agent runs", async t => {
+  const { studio, root } = await fixture(t, async () => assert.fail("Agent should not run"));
+  await fs.writeFile(path.join(root, "app.txt"), "user edits");
+  await assert.rejects(studio.workflows.create(options), /Commit or stash/);
+  assert.equal(await fs.readFile(path.join(root, "app.txt"), "utf8"), "user edits");
+});
+
+test("building a new project initializes its local baseline on explicit Build", async t => {
+  const { studio, root, git } = await fixture(t, async () => {
+    await fs.writeFile(path.join(root, "app.txt"), "new project");
+  }, false);
+  await assert.rejects(fs.access(path.join(root, ".git")));
+  await studio.workflows.create(options);
+  await studio.workflows.waitForIdle();
+  assert.equal(studio.workflows.active!.status, "accepted", studio.workflows.active!.error);
+  assert.equal(await git("log", "-1", "HEAD^", "--format=%s"), "open-template: Initialize project");
+  assert.equal(await git("show", "HEAD:app.txt"), "new project");
+});
+
+test("restart finalizes a published Git commit without creating a second commit", async t => {
+  const { studio, root, git } = await fixture(t, async () => {
+    await fs.writeFile(path.join(root, "app.txt"), "ready");
+  });
+  studio.store.saveAppliedSnapshot = async () => { throw new Error("Interrupted after publishing Git commit"); };
+  await studio.workflows.create(options);
+  await studio.workflows.waitForIdle();
+  assert.equal(studio.workflows.active!.status, "failed");
+  const commit = await git("rev-parse", "HEAD");
+  assert.equal(commit, studio.workflows.active!.git!.commit);
+  const reopened = new Studio(new Store(root, "folder"), {
+    async status() { return { available: true }; },
+    async run() { throw new Error("Agent should not be called again"); },
+  });
+  t.after(() => reopened.close());
+  await reopened.init();
+  assert.equal(reopened.workflows.active!.status, "accepted");
+  assert.equal(reopened.store.state.appliedSnapshotHash, reopened.workflows.active!.snapshot.hash);
+  assert.equal(await git("rev-parse", "HEAD"), commit);
+});
+
+test("Cancel preserves newer commits and working tree changes if HEAD moves", async t => {
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const { studio, root, git } = await fixture(t, async call => {
+    await fs.writeFile(path.join(root, "app.txt"), "partial");
+    started();
+    await new Promise<void>(resolve => call.signal.addEventListener("abort", () => resolve(), { once: true }));
+  });
+  const run = await studio.workflows.create(options);
+  await ready;
+  await git("commit", "--allow-empty", "--no-gpg-sign", "-m", "Newer user commit");
+  const newer = await git("rev-parse", "HEAD");
+  await assert.rejects(studio.workflows.cancel(run.id), /Git HEAD changed/);
+  assert.equal(await git("rev-parse", "HEAD"), newer);
+  assert.equal(await fs.readFile(path.join(root, "app.txt"), "utf8"), "partial");
+});

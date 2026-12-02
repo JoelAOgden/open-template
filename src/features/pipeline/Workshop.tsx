@@ -38,7 +38,9 @@ export function Workshop({ workflow, select }: { workflow?: WorkflowView | null;
             <div className="workshop-app-tiles">{[0, 1, 2, 3].map(i => <div key={i} className={workflow && state.completed / Math.max(stages.length, 1) >= (i + 1) / 4 ? 'built' : ''}><span /><i /><i /></div>)}</div>
           </div>
         </div>
-        {['review', 'accepted'].includes(status) && <span className="workshop-app-stamp"><Check size={20} /><span>{status === 'accepted' ? 'Applied' : workflow?.acceptancePolicy==='automatic' ? workflow.applying?'Applying':'Not applied' : 'Ready to review'}</span></span>}
+        {['review', 'accepted'].includes(status) && <span className="workshop-app-stamp"><Check size={20} /><span>{workflow?.direct
+          ? (status === 'accepted' ? 'Committed' : workflow.applying ? 'Committing' : 'Ready to commit')
+          : status === 'accepted' ? 'Applied' : workflow?.acceptancePolicy === 'automatic' ? workflow.applying ? 'Applying' : 'Not applied' : 'Ready to review'}</span></span>}
         {['paused', 'failed', 'blocked'].includes(status) && <span className="workshop-app-stamp attention">{status === 'paused' ? <Pause size={18} /> : <CircleAlert size={18} />}<span>{status === 'paused' ? 'Work saved' : 'Needs attention'}</span></span>}
       </div>
       <div className="workshop-bench" aria-hidden="true"><span /><span /><span /></div>
