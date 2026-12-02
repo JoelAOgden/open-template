@@ -43,6 +43,8 @@ Install Git and open the repository root on a local branch. Start each Codex bui
 
 Codex edits the selected working tree and can read its Git history. Each successful run creates a local commit. Cancel stops the agent, restores the starting commit and removes new untracked source files. Keep external source edits out of the working tree until the run finishes or is cancelled. Restore previous version records a new commit that reverses the latest run. The app keeps Studio files out of its commits using the repository’s local Git exclusions. Commits stay on your machine.
 
+Build uses the full specification when the checked-out branch lacks the commit for the last applied specification. When Cancel refuses to reset a changed branch or commit, **Close run and keep Git changes** ends the run and leaves the specification pending for the next build.
+
 Saved draft runs, Gemini and Claude continue to use the draft workflow.
 
 ### Writing specifications with AI

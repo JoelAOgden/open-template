@@ -78,10 +78,8 @@ export class Workflows {
     catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return; throw e; }
     const w = this.active = await this.get(id);
     if (w.cancellationRequested && w.status !== "accepted") {
-      if (!w.cancelled) await this.discardCancelled(w).catch(async error => {
-        w.status = "failed"; w.error = (error as Error).message;
-        await this.persist(w);
-      });
+      if (!w.cancelled && !this.refusedGitCancellation(w))
+        await this.discardCancelled(w).catch(error => this.saveCancellationFailure(w, error));
       return;
     }
     if (this.store.layout === "folder" && w.workspaceRoot !== this.store.root) {
@@ -156,16 +154,40 @@ export class Workflows {
   private current(id: string) {
     this.idle(); if (this.active?.id !== id) throw new AppError("Only the active workflow can be changed.", 409); return this.active;
   }
+  private async appliedGitCommit(hash: string) {
+    const saved = this.store.state.appliedGitCommit;
+    if (saved !== undefined) return saved;
+    // Runs created before the state stored a Git commit still have it in history.
+    if (this.active?.status === "accepted" && this.active.snapshot.hash === hash)
+      return this.active.git?.commit ?? null;
+    const revision = this.store.state.revisions?.at(-1);
+    if (revision?.hash !== hash) return null;
+    const workflow = await this.get(revision.workflowId).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    return workflow?.status === "accepted" ? workflow.git?.commit ?? null : null;
+  }
   async create(options: { fullSpec: boolean; source: "project" | "saved-draft"; acceptancePolicy?: "automatic" | "manual" }) {
     options={...options,acceptancePolicy:options.acceptancePolicy??"automatic"};
     this.idle();
     if (this.active && !["accepted", "dismissed"].includes(this.active.status)) throw new AppError("Resume, accept or dismiss the existing workflow first.", 409);
     const available = await this.agent.status(this.store.settings); if (!available.available) throw new AppError(available.error!, 503);
     const snapshot = await this.store.snapshot();
-    const before = options.fullSpec ? null : await this.store.appliedSnapshot();
+    const runtimePlatform = hostPlatform(), launch = launcher(runtimePlatform);
+    const direct = this.store.layout === "folder" && options.source === "project" &&
+      options.acceptancePolicy === "automatic" && (this.store.settings.provider ?? "codex") === "codex";
+    const base = await this.store.projectManifest(this.store.codeDir);
+    const git = direct ? await this.git().begin(base, launch) : undefined;
+    const baselineHash = this.store.state.appliedSnapshotHash;
+    let branchBaseline = baselineHash;
+    if (git && branchBaseline) {
+      const appliedCommit = await this.appliedGitCommit(branchBaseline);
+      if (!appliedCommit || !await this.git().containsCommit(git.base, appliedCommit)) branchBaseline = null;
+    }
+    const before = options.fullSpec ? null : await this.store.appliedSnapshot(branchBaseline);
     const diff = definitionDiff(before, snapshot);
     if (!diff.changes.length) throw new AppError("No definition changes. Choose Review full specification to check existing code against all documents.", 409);
-    const base = await this.store.projectManifest(this.store.codeDir);
     let initial = base;
     if (options.source === "saved-draft") {
       if (!this.store.state.checkpoint) throw new AppError("No saved earlier draft.", 409);
@@ -173,17 +195,13 @@ export class Workflows {
       if (manifestHash(base) !== saved.info.baseHash) throw new AppError("The earlier draft's baseline no longer matches the project source.", 409);
       initial = saved.result;
     }
-    const runtimePlatform = hostPlatform(), launch = launcher(runtimePlatform);
-    const direct = this.store.layout === "folder" && options.source === "project" &&
-      options.acceptancePolicy === "automatic" && (this.store.settings.provider ?? "codex") === "codex";
-    const git = direct ? await this.git().begin(base, launch) : undefined;
     if (!git && !Object.hasOwn(initial, launch.filename)) initial = {...initial, [launch.filename]:Buffer.from(launch.stub)};
     const id = randomUUID(), sections = sectionsForDiff(snapshot, before, diff).filter(s => hasSectionContent(snapshot, s.id) || hasSectionContent(before, s.id));
-    const singleSectionUpdate = !!this.store.state.appliedSnapshotHash && sections.length === 1
+    const singleSectionUpdate = !!branchBaseline && sections.length === 1
         && diff.changes.every(change => change.sectionId === sections[0].id);
-    const selection = selectPipeline(before,snapshot,diff,sections,!!this.store.state.appliedSnapshotHash,options.fullSpec);
+    const selection = selectPipeline(before,snapshot,diff,sections,!!branchBaseline,options.fullSpec);
     const w: Workflow = { git, acceptancePolicy:options.acceptancePolicy??"manual", ...(options.acceptancePolicy==="automatic"?{pipelineMode:selection.mode,diffStats:selection.stats}:{}), runtimePlatform, workspaceRoot: this.store.root, version: 1, executionMode: "prompt", validationPolicyVersion: 1, runtimePolicyVersion: 1, id, createdAt: stamp(), updatedAt: stamp(), status: "ready", snapshot,
-      baselineHash: this.store.state.appliedSnapshotHash, baseSourceHash: manifestHash(base), sourceHash: manifestHash(initial), source: options.source,
+      baselineHash, baseSourceHash: manifestHash(base), sourceHash: manifestHash(initial), source: options.source,
       settings: { ...this.store.settings }, decisionContext: await decisionContext(this.store, snapshot), sections, stages: options.acceptancePolicy==="automatic" ? selection.stages : fixedStages(sections, !singleSectionUpdate), sessions: {}, changedFiles: changes(base, initial), referenceHashes: {}, replies: [] };
     const root = await this.root(w); await fs.mkdir(root, { recursive: true });
     if (!git) {
@@ -347,13 +365,21 @@ export class Workflows {
   async cancel(id:string) {
     const w=this.active;
     if(!w||w.id!==id)throw new AppError("Only the active run can be cancelled.",409);
-    if(w.applying||w.status==="accepted")throw new AppError("Changes are already applying or applied. Cancel is no longer available.",409);
-    w.cancellationRequested=true;await this.persist(w);
-    await this.stop();
-    try { await this.discardCancelled(w); }
-    catch (error) {
-      w.status = "failed"; w.error = (error as Error).message; await this.persist(w); throw error;
+    if(w.applying||["accepted", "dismissed"].includes(w.status))throw new AppError("This run is applying or closed. Cancel is no longer available.",409);
+    w.cancellationRequested = true; w.cancellationFailed = false; await this.persist(w);
+    try {
+      await this.stop();
+      await this.discardCancelled(w);
+    } catch (error) {
+      await this.saveCancellationFailure(w, error); throw error;
     }
+  }
+  private refusedGitCancellation(w: Workflow) {
+    return !!w.git && !!w.cancellationRequested && (w.cancellationFailed ?? w.status === "failed");
+  }
+  private async saveCancellationFailure(w: Workflow, error: unknown) {
+    w.cancellationFailed = true; w.status = "failed"; w.error = (error as Error).message;
+    await this.persist(w);
   }
   private async discardCancelled(w:Workflow) {
     if (w.git) {
@@ -367,7 +393,16 @@ export class Workflows {
   }
   async stop() { this.controller?.abort(new Error("Stopped by user.")); await this.job; }
   async waitForIdle() { await this.job; }
-  async dismiss(id: string) { const w = this.current(id); if (w.git || ["accepted", "dismissed"].includes(w.status)) throw new AppError(w.git ? "Cancel the run to restore the starting commit." : "Workflow already closed.", 409); w.status = "dismissed"; await this.persist(w); }
+  async dismiss(id: string) {
+    const w = this.current(id);
+    if (["accepted", "dismissed"].includes(w.status)) throw new AppError("Workflow already closed.", 409);
+    if (w.git) {
+      if (!this.refusedGitCancellation(w)) throw new AppError("Cancel the run to restore the starting commit.", 409);
+      w.cancellationRequested = false; delete w.cancellationFailed;
+      w.decisions = []; w.sessions = {};
+    }
+    w.status = "dismissed"; await this.persist(w);
+  }
   private async freezePrompts(w: Workflow, root: string) {
     const names = new Set(w.stages.flatMap(s => s.kind === "section"
         ? [s.promptTemplate??"section", s.focusTemplate??`section-${sectionFocus(w.sections.find(section => section.id === s.sectionId)?.slug)}`]
@@ -513,7 +548,7 @@ export class Workflows {
     await this.assertReferences(w);
     const result = await this.store.projectManifest(await this.output(w));
     if (await this.sourceHash(w, result) !== w.sourceHash) throw new AppError("Source changed since the last completed step.", 409);
-    if (w.git) return this.commitGit(w);
+    if (w.git) return this.commitGit(w, result);
     const base = await this.base(w);
     if (manifestHash(await this.store.projectManifest(this.store.codeDir)) !== w.baseSourceHash || this.store.state.appliedSnapshotHash !== w.baselineHash) throw new AppError("Project or applied baseline changed since this run. Nothing imported.", 409);
     const prior = { ...this.store.state };
@@ -550,7 +585,7 @@ export class Workflows {
       }
       revisions = [...history, { n: (last?.n ?? 0) + 1, hash: w.snapshot.hash, workflowId: w.id, appliedAt: stamp(), sectionIds }];
     }
-    this.store.state = { ...this.store.state, appliedSnapshotHash: w.snapshot.hash, revisions, implementationPending: false };
+    this.store.state = { ...this.store.state, appliedSnapshotHash: w.snapshot.hash, appliedGitCommit: w.git?.commit ?? null, revisions, implementationPending: false };
     await this.store.saveState();
   }
   private async publishDecisions(w: Workflow) {
@@ -559,7 +594,7 @@ export class Workflows {
       catch (error) { w.error = `Changes applied, but decision notes could not be saved: ${(error as Error).message}`; await this.persist(w); }
     }
   }
-  private async commitGit(w: Workflow) {
+  private async commitGit(w: Workflow, result: Manifest) {
     const run = w.git!, git = this.git();
     if (run.commit && await git.head(run) === run.commit) return this.finishGitCommit(w);
     if (this.store.state.appliedSnapshotHash !== w.baselineHash)
@@ -567,7 +602,7 @@ export class Workflows {
     const subject = `open-template: Build ${w.snapshot.project.name.replace(/[\r\n]+/g, " ")}`;
     const summaries = w.stages.map(stage => stage.attempts.at(-1)?.output?.summary).filter(Boolean).join("\n\n").slice(0, 2500);
     const detail = `Run: ${w.id}\nSections: ${w.sections.map(section => section.name).join(", ").slice(0, 500)}\n\n${summaries}`.replace(/\0/g, "");
-    run.commit = await git.prepareCommit(run, subject, detail);
+    run.commit = await git.prepareCommit(run, result, subject, detail);
     if (await this.sourceHash(w, await this.store.projectManifest(this.store.codeDir)) !== w.sourceHash)
       throw new AppError("The working tree changed while recording the commit.", 409);
     // Persist the exact object before publishing it so restart can recognize it.

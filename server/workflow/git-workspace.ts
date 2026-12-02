@@ -7,8 +7,22 @@ import { cleanEnv } from "../processes.js";
 import type { Workflow } from "../../shared/workflow.js";
 
 type GitRun = NonNullable<Workflow["git"]>;
+type TreeEntry = { mode: string; type: string; object: string };
 const exec = promisify(execFile);
 const managed = (file: string) => [".project-studio", ".agents", "agents.md", ".studio-tmp"].includes(file.split("/")[0].toLowerCase());
+const sourcePath = (file: string) => !managed(file) && file.split("/").every(allowedEntry);
+
+function initiallyIgnored(run: GitRun, file: string) {
+  const relative = file.replace(/\/$/, "");
+  return run.ignored.some(entry => {
+    const ignored = entry.replace(/\/$/, "");
+    return relative === ignored || relative.startsWith(ignored + "/");
+  });
+}
+
+class GitCommandError extends AppError {
+  constructor(message: string, readonly exitCode?: number | string) { super(message, 409); }
+}
 
 export class GitWorkspace {
   constructor(private root: string) {}
@@ -24,7 +38,7 @@ export class GitWorkspace {
     } catch (error) {
       const e = error as NodeJS.ErrnoException & { stderr?: Buffer };
       if (e.code === "ENOENT") throw new AppError("Git is required for direct editing. Install Git and restart open-template.", 409);
-      throw new AppError(e.stderr?.toString().trim() || e.message, 409);
+      throw new GitCommandError(e.stderr?.toString().trim() || e.message, e.code);
     }
   }
 
@@ -71,6 +85,9 @@ export class GitWorkspace {
     const entries = await this.entries();
     if (entries.some(({ status, file }) => status !== "!!" && !(status === "??" && managed(file))))
       throw new AppError("Commit or stash your existing Git changes before building with Codex.", 409);
+    const baseline = await this.tree(position.base);
+    await this.verifyTree(baseline, this.trackedSource(baseline), source, file =>
+      `Commit or stash your existing Git changes before building with Codex. The Git baseline differs from ${file}.`);
     await this.excludeStudioFiles();
     return { ...position, ignored: entries.filter(e => e.status === "!!" && !managed(e.file)).map(e => e.file) };
   }
@@ -96,6 +113,52 @@ export class GitWorkspace {
     if (await this.head(run) !== expected) throw new AppError("Git HEAD changed since this run started. The app left your changes in place.", 409);
   }
 
+  async containsCommit(head: string, commit: string) {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return false;
+    try {
+      await this.git("rev-parse", "--verify", "--quiet", `${commit}^{commit}`);
+      await this.git("merge-base", "--is-ancestor", commit, head);
+      return true;
+    } catch (error) {
+      if (error instanceof GitCommandError && error.exitCode === 1) return false;
+      throw error;
+    }
+  }
+
+  private async tree(ref: string) {
+    const entries = await this.git("ls-tree", "-r", "-z", ref);
+    return new Map(entries.toString().split("\0").filter(Boolean).map(entry => {
+      const tab = entry.indexOf("\t");
+      const [mode, type, object] = entry.slice(0, tab).split(" ");
+      return [entry.slice(tab + 1), { mode, type, object }];
+    }));
+  }
+
+  private trackedSource(tree: Map<string, TreeEntry>) {
+    return [...tree].filter(([file, entry]) => entry.type === "blob" && sourcePath(file)).map(([file]) => file);
+  }
+
+  private async verifyTree(tree: Map<string, TreeEntry>, files: string[], source: Manifest, message: (file: string) => string) {
+    const present = files.filter(file => Object.hasOwn(source, file));
+    // Hash through Git so e.g. an end-of-line filter is treated the same as in git add.
+    const hashes = (await this.batches(["hash-object"], present)).toString().split("\n");
+    const objects = new Map(present.map((file, i) => [file, hashes[i]?.trim()]));
+    const checkMode = process.platform !== "win32" &&
+      await this.value("config", "--type=bool", "--default=true", "--get", "core.filemode") === "true";
+    for (const file of files) {
+      const entry = tree.get(file);
+      if (!objects.has(file)) {
+        if (entry) throw new AppError(message(file), 409);
+        continue;
+      }
+      if (entry?.type !== "blob" || entry.object !== objects.get(file)) throw new AppError(message(file), 409);
+      if (checkMode) {
+        const stat = await fs.lstat(await checkedPath(this.root, file, true));
+        if (entry.mode !== ((stat.mode & 0o100) ? "100755" : "100644")) throw new AppError(message(file), 409);
+      }
+    }
+  }
+
   async fingerprint(source: Manifest) {
     const modes = process.platform === "win32" ? [] : await Promise.all(Object.keys(source).sort().map(async file =>
       (await fs.lstat(await checkedPath(this.root, file, true))).mode & 0o100));
@@ -105,7 +168,7 @@ export class GitWorkspace {
   async changes(run: GitRun, source: Manifest) {
     const old: Manifest = {}, current: Manifest = {};
     for (const { status, file } of await this.entries()) {
-      if (managed(file) || status === "!!" || !relativeParts(file).every(allowedEntry)) continue;
+      if (!sourcePath(file) || status === "!!" || initiallyIgnored(run, file)) continue;
       if (status !== "??" && !status.includes("A")) old[file] = await this.git("show", `${run.base}:${file}`);
       if (source[file]) current[file] = source[file];
     }
@@ -113,26 +176,39 @@ export class GitWorkspace {
   }
 
   private async batches(args: string[], files: string[]) {
+    const output: Buffer[] = [];
     let batch: string[] = [], length = 0;
     for (const file of files) {
       if (length + file.length > 7000 && batch.length) {
-        await this.git(...args, "--", ...batch);
+        output.push(await this.git(...args, "--", ...batch));
         batch = []; length = 0;
       }
       batch.push(file); length += file.length + 3;
     }
-    if (batch.length) await this.git(...args, "--", ...batch);
+    if (batch.length) output.push(await this.git(...args, "--", ...batch));
+    return Buffer.concat(output);
   }
 
-  async prepareCommit(run: GitRun, message: string, details: string) {
+  async prepareCommit(run: GitRun, source: Manifest, message: string, details: string) {
     await this.assertHead(run, run.base);
-    const paths = (await this.entries()).filter(e => e.status !== "!!" && !(e.status === "??" && managed(e.file)));
+    const paths = (await this.entries()).filter(({ status, file }) =>
+      status !== "!!" && !(status === "??" && (managed(file) || initiallyIgnored(run, file))));
     for (const { file } of paths) {
-      if (managed(file) || !relativeParts(file).every(allowedEntry))
+      if (!sourcePath(file) || initiallyIgnored(run, file) || !relativeParts(file).every(allowedEntry))
         throw new AppError(`The run changed a file outside the managed source: ${file}.`, 409);
     }
-    await this.batches(["add", "-A"], paths.map(e => e.file));
+    const files = paths.map(e => e.file);
+    const base = await this.tree(run.base);
+    await this.batches(["add", "-A"], files);
     const tree = await this.value("write-tree");
+    const staged = await this.tree(tree);
+    const permitted = new Set([...this.trackedSource(base), ...files]);
+    for (const file of new Set([...base.keys(), ...staged.keys()])) {
+      if (!permitted.has(file) && (base.get(file)?.object !== staged.get(file)?.object || base.get(file)?.mode !== staged.get(file)?.mode))
+        throw new AppError(`Git staged a file outside the managed source: ${file}.`, 409);
+    }
+    await this.verifyTree(staged, [...permitted], source, file =>
+      `Git did not stage the working tree contents of ${file}. Check its Git index flags, then retry committing.`);
     return this.value("commit-tree", tree, "-p", run.base, "-m", message, "-m", details);
   }
 
@@ -143,12 +219,10 @@ export class GitWorkspace {
 
   async cancel(run: GitRun) {
     await this.assertHead(run, run.base);
-    const ignored = new Set(run.ignored.map(file => file.replace(/\/$/, "")));
     const cleanable = (file: string) => {
       if (managed(file)) return false;
-      const parts = relativeParts(file.replace(/\/$/, ""));
-      const relative = parts.join("/");
-      return !parts.some((_, i) => ignored.has(parts.slice(0, i + 1).join("/"))) &&
+      const relative = relativeParts(file.replace(/\/$/, "")).join("/");
+      return !initiallyIgnored(run, relative) &&
         !run.ignored.some(file => file.startsWith(relative + "/"));
     };
     // Collect paths before reset because the run may have changed ignore rules.
@@ -159,7 +233,8 @@ export class GitWorkspace {
   }
 
   private async assertRestorable(run: GitRun) {
-    if (await this.head(run) !== run.commit || (await this.entries()).some(e => e.status !== "!!" && !(e.status === "??" && managed(e.file))))
+    if (await this.head(run) !== run.commit || (await this.entries()).some(({ status, file }) =>
+      status !== "!!" && !(status === "??" && (managed(file) || initiallyIgnored(run, file)))))
       throw new AppError("Project changed after this run. Restore would overwrite newer work.", 409);
   }
 

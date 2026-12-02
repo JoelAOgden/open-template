@@ -34,7 +34,7 @@ export function workshopState(w?: WorkflowView | null) {
     failed: ['A little help needed', 'I couldn’t finish this step. Your work is saved.'],
     review: ['Ready for a look', 'The work is ready for you to review.'],
     accepted: ['Changes are in', 'Your project has been updated.'],
-    dismissed: ['Put aside for now', 'This draft is saved in your history.'],
+    dismissed: ['Put aside for now', w?.direct ? 'This run is closed. You can start another build.' : 'This draft is saved in your history.'],
   };
   const [title, fallback] = w?.rolledBack ? ["Previous version restored", "Your specification edits are kept for the next run."]
     : w?.cancelled ? ["Run cancelled", w.direct ? "The working tree was restored to the starting commit." : "This run’s code changes were discarded. Your project is unchanged."]

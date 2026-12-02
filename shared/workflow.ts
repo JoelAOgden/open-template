@@ -60,6 +60,7 @@ export type Workflow = {
   diffStats?: {version:1;added:number;deleted:number;imagesChanged:boolean};
   rolledBack?: boolean;
   cancellationRequested?: boolean;
+  cancellationFailed?: boolean;
   applying?: boolean;
   cancelled?: boolean;
   workspaceRoot?: string;

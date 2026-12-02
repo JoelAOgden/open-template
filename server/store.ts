@@ -98,6 +98,7 @@ export class Store {
   project!: Project;
   state: {
     appliedSnapshotHash: string | null;
+    appliedGitCommit?: string | null;
     sessionId: string | null;
     runId: string | null;
     checkpoint?: CheckpointInfo;

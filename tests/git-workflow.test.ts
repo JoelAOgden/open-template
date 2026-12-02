@@ -54,6 +54,7 @@ test("Codex edits the live Git tree, can read its history and leaves one local c
   const saved = studio.workflows.active!;
   assert.equal(run.direct, true);
   assert.equal(saved.status, "accepted", saved.error);
+  assert.equal(studio.store.state.appliedGitCommit, saved.git?.commit);
   assert.deepEqual(studio.store.state.revisions?.map(({ n, hash, workflowId }) => ({ n, hash, workflowId })), [
     { n: 1, hash: saved.snapshot.hash, workflowId: run.id },
   ]);
@@ -114,6 +115,72 @@ test("dirty source blocks direct editing before the agent runs", async t => {
   assert.equal(await fs.readFile(path.join(root, "app.txt"), "utf8"), "user edits");
 });
 
+test("editing .gitignore never commits local files or directories ignored at the start", async t => {
+  const { studio, root, git } = await fixture(t, async () => {
+    await fs.writeFile(path.join(root, ".gitignore"), "/build/\n");
+    await fs.writeFile(path.join(root, "app.txt"), "after");
+    await fs.writeFile(path.join(root, "new.txt"), "new source");
+  });
+  await fs.writeFile(path.join(root, ".gitignore"), "/cache/\n/local-config.json\n");
+  await git("add", ".gitignore");
+  await git("commit", "--no-gpg-sign", "-m", "Ignore local configuration");
+  await fs.writeFile(path.join(root, "local-config.json"), '{"local":true}');
+  await fs.mkdir(path.join(root, "cache"));
+  await fs.writeFile(path.join(root, "cache", "local.txt"), "local-only");
+  await studio.workflows.create(options);
+  await studio.workflows.waitForIdle();
+  const run = studio.workflows.active!;
+  assert.equal(run.status, "accepted", run.error);
+  assert.equal(await git("show", "HEAD:new.txt"), "new source");
+  assert.equal(await git("ls-tree", "-r", "--name-only", "HEAD", "cache", "local-config.json"), "");
+  assert.ok(!run.changedFiles.some(change => /^(cache\/|local-config\.json$)/.test(change.path)));
+  assert.equal(await fs.readFile(path.join(root, "local-config.json"), "utf8"), '{"local":true}');
+});
+
+test("an assume-unchanged edit cannot advance the specification without entering the Git commit", async t => {
+  let calls = 0;
+  const { studio, root, git } = await fixture(t, async () => {
+    calls++;
+    await fs.writeFile(path.join(root, "app.txt"), "after");
+  });
+  const start = await git("rev-parse", "HEAD");
+  await git("update-index", "--assume-unchanged", "app.txt");
+  const run = await studio.workflows.create(options);
+  await studio.workflows.waitForIdle();
+  const attempts = calls;
+  assert.equal(studio.workflows.active!.status, "failed");
+  assert.match(studio.workflows.active!.error!, /app\.txt/);
+  assert.equal(await git("rev-parse", "HEAD"), start);
+  assert.equal(studio.store.state.appliedSnapshotHash, null);
+  assert.equal(await fs.readFile(path.join(root, "app.txt"), "utf8"), "after");
+  await git("update-index", "--no-assume-unchanged", "app.txt");
+  await studio.workflows.retryApply(run.id);
+  assert.equal(calls, attempts);
+  assert.equal(await git("show", "HEAD:app.txt"), "after");
+  assert.equal(studio.workflows.active!.status, "accepted");
+});
+
+test("a Git branch without the applied build starts from the full specification", async t => {
+  const { studio, root, git } = await fixture(t, async () => {
+    await fs.writeFile(path.join(root, "app.txt"), "built");
+  });
+  await git("branch", "before-studio-build");
+  await studio.workflows.create(options);
+  await studio.workflows.waitForIdle();
+  assert.equal(studio.workflows.active!.status, "accepted", studio.workflows.active!.error);
+  // Saved direct runs can predate the appliedGitCommit field.
+  delete studio.store.state.appliedGitCommit;
+  await git("commit", "--allow-empty", "--no-gpg-sign", "-m", "Follow-up commit");
+  await assert.rejects(studio.workflows.create(options), /No definition changes/);
+  await git("switch", "before-studio-build");
+  assert.equal(await git("show", "HEAD:app.txt"), "before");
+  const run = await studio.workflows.create(options);
+  await studio.workflows.waitForIdle();
+  assert.equal(run.pipelineMode, "first-project");
+  assert.equal(studio.workflows.active!.status, "accepted", studio.workflows.active!.error);
+  assert.equal(await git("show", "HEAD:app.txt"), "built");
+});
+
 test("building a new project initializes its local baseline on explicit Build", async t => {
   const { studio, root, git } = await fixture(t, async () => {
     await fs.writeFile(path.join(root, "app.txt"), "new project");
@@ -163,4 +230,34 @@ test("Cancel preserves newer commits and working tree changes if HEAD moves", as
   await assert.rejects(studio.workflows.cancel(run.id), /Git HEAD changed/);
   assert.equal(await git("rev-parse", "HEAD"), newer);
   assert.equal(await fs.readFile(path.join(root, "app.txt"), "utf8"), "partial");
+});
+
+test("a refused cancellation can be closed without resetting Git or consuming the specification", async t => {
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  let pause = true;
+  const { studio, root, git } = await fixture(t, async call => {
+    if (!pause) return;
+    await fs.writeFile(path.join(root, "app.txt"), "committed by the user");
+    started();
+    await new Promise<void>(resolve => call.signal.addEventListener("abort", () => resolve(), { once: true }));
+  });
+  const run = await studio.workflows.create(options);
+  await ready;
+  await git("add", "app.txt");
+  await git("commit", "--no-gpg-sign", "-m", "Keep current work");
+  const newer = await git("rev-parse", "HEAD");
+  await assert.rejects(studio.workflows.cancel(run.id), /Git HEAD changed/);
+  const reopened = new Studio(new Store(root, "folder"), studio.agent);
+  t.after(() => reopened.close());
+  await reopened.init();
+  await reopened.workflows.dismiss(run.id);
+  assert.equal(reopened.workflows.active!.status, "dismissed");
+  assert.equal(reopened.store.state.appliedSnapshotHash, null);
+  assert.equal(await git("rev-parse", "HEAD"), newer);
+  assert.equal(await git("show", "HEAD:app.txt"), "committed by the user");
+  pause = false;
+  await reopened.workflows.create(options);
+  await reopened.workflows.waitForIdle();
+  assert.equal(reopened.workflows.active!.status, "accepted", reopened.workflows.active!.error);
 });
