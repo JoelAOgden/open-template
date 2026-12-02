@@ -10,24 +10,27 @@ import { Workflows } from "./workflow.js";
 import type { CodingAgent } from "./codex-cli.js";
 import { PipelineHistory } from "./pipeline-history.js";
 import { BlockAI } from "./block-ai.js";
+import { SpecValidation } from "./spec-validation.js";
 
 // Editor, preview and fixed workflow orchestration.
 export class Studio {
   session: PlanSession | null = null;
   run: Run | null = null;
   private previewBusy = false;
-  get busy() { return this.previewBusy || this.workflows.busy; }
+  get busy() { return this.previewBusy || this.workflows.busy || this.specValidation.busy; }
   workspaceKey = randomUUID();
   readonly agent?: CodingAgent;
   workflows: Workflows;
   runner: Runner;
   pipelines: PipelineHistory;
   blockAI: BlockAI;
+  specValidation: SpecValidation;
   private previewController: AbortController | null = null;
   private previewJob: Promise<void> | null = null;
   constructor(public store: Store, agent?: CodingAgent) {
     this.agent = agent;
     this.blockAI = new BlockAI(store, agent);
+    this.specValidation = new SpecValidation(store, agent);
     this.workflows = new Workflows(store, agent);
     this.runner = new Runner(store.codeDir, undefined, store.layout === "folder" ? "project" : "project_src");
     this.pipelines = new PipelineHistory(store);
@@ -62,6 +65,7 @@ export class Studio {
     const mutationQueue = this.workflows.mutateDefinitions;
     this.store = next.store; this.workflows = next.workflows; this.runner = next.runner; this.pipelines = next.pipelines;
     this.blockAI = next.blockAI;
+    this.specValidation = next.specValidation;
     this.session = next.session; this.run = next.run; this.workspaceKey = randomUUID();
     this.workflows.mutateDefinitions = mutationQueue;
     this.previewController = null; this.previewJob = null;
@@ -103,5 +107,5 @@ export class Studio {
     await this.runner.stop();
     await this.previewJob;
   }
-  async close() { await this.blockAI.stop(); await this.workflows.stop(); await this.stopProject(); }
+  async close() { await this.specValidation.stop(); await this.blockAI.stop(); await this.workflows.stop(); await this.stopProject(); }
 }
