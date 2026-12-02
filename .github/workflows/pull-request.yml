@@ -26,6 +26,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run check:architecture
+      - run: npm run build
       - name: Run Node tests
         shell: bash
         run: |
@@ -33,6 +34,5 @@ jobs:
             sed -nE 's/^not ok [0-9]+ - /::error::Node test failed: /p' "$RUNNER_TEMP/node-tests.tap"
             exit 1
           }
-      - run: npm run build
       - run: npx playwright install chromium
       - run: npm run test:e2e
