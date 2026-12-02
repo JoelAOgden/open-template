@@ -38,6 +38,7 @@ import type { AgentSettings } from "../../shared/agent-settings";
 import { useDefinitionImports } from "../features/specification/useDefinitionImports";
 import { IMPORT_ACCEPT } from "../../shared/imports";
 import {useRevision} from "../features/versions/useRevision";
+import { ValidationDialog } from "../features/validation/ValidationDialog";
 
 export function App() {
   const confirmAction = useConfirm();
@@ -64,6 +65,7 @@ export function App() {
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [validationOpen, setValidationOpen] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState<"new" | "open" | null>(null);
   const importState = useRef({ busy: false, epoch: 0 });
   const [applyNotice, setApplyNotice] = useState("");
@@ -324,6 +326,10 @@ Replace them to give the agent your requirements. Build anyway?`)) return;
             )}
           </span>
 
+            <Button variant="quiet" disabled={acting || launching || importing || state.workflow?.status === "running"}
+                    onClick={() => { void flush().then(saved => { if (saved) setValidationOpen(true); }); }}>
+              Validate spec
+            </Button>
             <Button
                 variant="primary"
                 size="large"
@@ -572,6 +578,13 @@ Replace them to give the agent your requirements. Build anyway?`)) return;
         {importConflict && <ImportConflict key={importConflict.index} {...importConflict} />}
         {settingsOpen && <Settings settings={state.settings} busy={busy}
                                    onSave={saveSettings} onClose={() => setSettingsOpen(false)} />}
+        {validationOpen && <ValidationDialog onClose={() => setValidationOpen(false)} onOpenFile={file => {
+          setValidationOpen(false);
+          closeDebug();
+          setWorkspaceTab("development");
+          setExplorerTab("files");
+          void openFile(file);
+        }} />}
       </div>
   );
 }

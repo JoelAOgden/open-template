@@ -20,6 +20,7 @@ import { MAX_FILE_BYTES, findOversize } from "./files.js";
 
 import {selectPipeline} from "./workflow/selection.js";
 import { GitWorkspace } from "./workflow/git-workspace.js";
+import { documentHasContent } from "../shared/sections.js";
 
 const sectionFocus = (slug?: string) => ["features", "design", "architecture", "testing"].includes(slug ?? "") ? slug! : "generic";
 const stamp = () => new Date().toISOString();
@@ -40,13 +41,7 @@ function stage(id: string, title: string, kind: StageKind, sessionKey: string, s
   return { id, title, kind, sessionKey, sectionId, status: "pending", attempts: [] };
 }
 function hasSectionContent(snapshot: Snapshot | null, id: string) {
-  return !!snapshot?.project.documents.some(d => d.sectionId === id && d.nodes.some(n => {
-    if (n.title?.trim()) return true;
-    if (n.type === "image") return true;
-    if (n.type === "list") return n.items.some(text => text.trim());
-    if (n.type === "table") return n.rows.some(row => row.some(text => text.trim()));
-    return !!n.text.trim();
-  }));
+  return !!snapshot?.project.documents.some(document => document.sectionId === id && documentHasContent(document));
 }
 export function fixedStages(sections: SectionChange[], includeFoundation = true): WorkflowStage[] {
   return [...(includeFoundation ? [stage("foundation", "Foundation", "foundation", "foundation")] : []),
