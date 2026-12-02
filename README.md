@@ -64,7 +64,7 @@ Build an installer with `npm run desktop:build` on the target OS and architectur
 
 ## GitHub releases
 
-GitHub Actions runs type checking, architecture checks, Node tests, the web build, and Chromium browser tests on pull requests. Pushes to `release` trigger installer builds and publication.
+GitHub Actions runs type checking, architecture checks, Node tests, the web build, and Chromium browser tests on macOS for pull requests. Pushes to `release` trigger installer builds and publication.
 
 Merge a PR into `release` to publish. The workflow automatically picks the next patch version above existing stable release tags and snapshot branches, using the version in `package.json` as a minimum. No manual version bump is needed.
 

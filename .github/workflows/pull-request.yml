@@ -13,7 +13,7 @@ concurrency:
 jobs:
   validate:
     name: Validate app
-    runs-on: ubuntu-24.04
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -26,7 +26,13 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run check:architecture
-      - run: npm test
+      - name: Run Node tests
+        shell: bash
+        run: |
+          npm test | tee "$RUNNER_TEMP/node-tests.tap" || {
+            sed -nE 's/^not ok [0-9]+ - /::error::Node test failed: /p' "$RUNNER_TEMP/node-tests.tap"
+            exit 1
+          }
       - run: npm run build
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install chromium
       - run: npm run test:e2e
