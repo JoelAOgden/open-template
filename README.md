@@ -35,6 +35,8 @@ npm run desktop:dev
 
 Setup downloads the provider CLI tools. Choose a provider in Settings and sign in with its CLI. Provider access and usage charges depend on your account. Generated projects may need additional development tools.
 
+In the desktop app, use **File** to create, open, or revisit a project. Click the current project name to rename it.
+
 For browser development, run `npm run dev` and open http://127.0.0.1:4310.
 
 ### Building with Codex and Git

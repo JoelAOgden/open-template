@@ -14,6 +14,8 @@ use std::{
 };
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+mod project_menu;
+
 struct Host {
     child: Mutex<Option<Child>>,
     port: AtomicU16,
@@ -268,6 +270,8 @@ fn main() {
     let setup_host = host.clone();
     let close_host = host.clone();
     let result = tauri::Builder::default()
+        .menu(project_menu::build)
+        .on_menu_event(project_menu::on_event)
         .setup(move |app| {
             let navigation = setup_host.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
