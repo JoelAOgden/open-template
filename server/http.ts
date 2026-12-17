@@ -151,6 +151,7 @@ export function createHttpServer(
           return;
         }
         if (req.method === "GET") {
+          if (url.pathname === "/api/spec-validation") { send(await studio.specValidation.view()); return; }
           if (url.pathname === "/api/services/status") {
             send(await services.status(ProviderSchema.parse(url.searchParams.get("provider")))); return;
           }
@@ -335,12 +336,14 @@ export function createHttpServer(
               return options.projects.open(studio,value.path,url.pathname === "/api/projects/new");
             }
             if (req.method === "POST" && url.pathname === "/api/workflows") {
+              if (studio.specValidation.busy) throw new AppError("Finish or cancel specification validation before building.", 409);
               const options = z.object({ fullSpec: z.boolean(), source: z.enum(["project", "saved-draft"]) }).strict().parse(input);
               await studio.stopProject();
               return studio.workflows.create({...options,acceptancePolicy:"automatic"});
             }
             const workflowAction = /^\/api\/workflows\/([^/]+)\/(resume|stop|accept|dismiss|cancel|rollback|retry-apply)$/.exec(url.pathname);
             if (req.method === "POST" && workflowAction) {
+              if (studio.specValidation.busy) throw new AppError("Finish or cancel specification validation before changing a build.", 409);
               const [, id, action] = workflowAction;
               z.string().uuid().parse(id);
               if (studio.workflows.active?.id !== id) throw new AppError("Only the active run can be changed.", 409);
@@ -357,6 +360,16 @@ export function createHttpServer(
                 if (action === "accept") { await studio.stopProject(); await studio.workflows.accept(id); }
               }
               return {};
+            }
+            if (req.method === "POST" && url.pathname === "/api/spec-validation") {
+              z.object({}).strict().parse(input);
+              if (studio.busy) throw new AppError("Finish the active operation before validating the specification.", 409);
+              return studio.specValidation.start();
+            }
+            if (req.method === "POST" && url.pathname === "/api/spec-validation/cancel") {
+              z.object({}).strict().parse(input);
+              await studio.specValidation.stop();
+              return studio.specValidation.view();
             }
 
             if (url.pathname === "/api/settings" && req.method === "POST")

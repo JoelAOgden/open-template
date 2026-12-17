@@ -5,11 +5,23 @@ import { Projects } from "../server/projects.js";
 import { Store } from "../server/store.js";
 import { Studio } from "../server/studio.js";
 import { createHttpServer } from "../server/http.js";
+import { launcher } from "../server/launcher.js";
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "studio-browser-"));
 const projects = new Projects(root); await projects.init();
 const studio = new Studio(new Store(path.join(root,"projects","fixture"),"folder"), {
   async status() { return { available: true }; },
   async run(call) {
+    if (call.prompt.startsWith("Validate the current project against its specification")) {
+      const documents = JSON.parse(await fs.readFile(path.join(call.cwd, "spec", "index.json"), "utf8"));
+      const document = documents.find((item: { section: string }) => item.section === "Features");
+      const spec = await fs.readFile(path.join(call.cwd, document.path), "utf8");
+      const requirement = spec.includes("Export saved reports as CSV.") ? "Export saved reports as CSV" : "Review the saved requirements";
+      return { status: "completed", summary: JSON.stringify({ documents: [{ documentId: document.id, findings: [
+        { requirement, status: "missing", evidence: "No CSV export was found in the project source.", files: [] },
+        { requirement: "Launch from the project folder", status: "partial", evidence: "The project still uses its starter launcher.", files: [launcher().filename] },
+        { requirement: "Provide a launcher file", status: "implemented", evidence: "The launcher exists in the project root.", files: [launcher().filename] },
+      ] }] }), requirements: [], findings: [] };
+    }
     if (call.prompt.startsWith("Help the user write one specification")) {
       const context = JSON.parse(await fs.readFile(path.join(call.cwd, "context.json"), "utf8"));
       const type = context.block?.type ?? "image";

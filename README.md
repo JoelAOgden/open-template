@@ -47,6 +47,12 @@ Build uses the full specification when the checked-out branch lacks the commit f
 
 Saved draft runs, Gemini and Claude continue to use the draft workflow.
 
+### Validating the specification
+
+Choose **Validate spec** to review the current documents against project source with the AI provider selected in Settings. The report groups missing, partial, and unverified requirements by section, and lets you open cited files. It is saved with the project. You can reopen the current report or run a fresh review.
+
+Validation inspects a read-only copy of the source and specification. It leaves both unchanged and doesn't launch the project. Runtime behavior that needs a live check appears as unverified.
+
 ### Writing specifications with AI
 
 Select a specification block to reveal **Ask AI**. Use a prompt to create or revise text, lists, tables, or images, then preview the result and choose **Use content** to save it. Adding an Image block offers **Upload image** or **Generate with AI**. Image generation is disabled when Claude is selected; the image controls explain how to switch providers or upload an image. Claude still supports text, lists, and tables. Image requests follow your prompt without imposing an image type. The selected provider must have an image-generation tool available; missing image-tool setup is reported without switching providers or using an extra API key. Requests use the provider and model selected in Settings with your existing CLI authentication. Cancel closes the prompt and stops an active request without replacing the block.
