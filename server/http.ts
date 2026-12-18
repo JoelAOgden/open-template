@@ -371,6 +371,13 @@ export function createHttpServer(
               await studio.specValidation.stop();
               return studio.specValidation.view();
             }
+            if (req.method === "POST" && url.pathname === "/api/spec-validation/fix") {
+              const { checkedAt } = z.object({ checkedAt: z.string().datetime() }).strict().parse(input);
+              if (studio.busy) throw new AppError("Finish the active operation before fixing findings.", 409);
+              const validationReport = await studio.specValidation.reportForFixes(checkedAt);
+              await studio.stopProject();
+              return studio.workflows.create({ fullSpec: false, source: "project", validationReport });
+            }
 
             if (url.pathname === "/api/settings" && req.method === "POST")
               return studio.updateSettings(input);

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { allowedEntry, AppError, changes, checkedPath, hash, manifestHash, relativeParts, type Manifest } from "../files.js";
+import { allowedEntry, AppError, changes, checkedPath, hash, manifest, manifestHash, relativeParts, type Manifest } from "../files.js";
 import { cleanEnv } from "../processes.js";
 import type { Workflow } from "../../shared/workflow.js";
 
@@ -11,6 +11,7 @@ type TreeEntry = { mode: string; type: string; object: string };
 const exec = promisify(execFile);
 const managed = (file: string) => [".project-studio", ".agents", "agents.md", ".studio-tmp"].includes(file.split("/")[0].toLowerCase());
 const sourcePath = (file: string) => !managed(file) && file.split("/").every(allowedEntry);
+const untrackedLocalFile = (status: string, file: string) => status === "??" && !sourcePath(file);
 
 function initiallyIgnored(run: GitRun, file: string) {
   const relative = file.replace(/\/$/, "");
@@ -25,11 +26,12 @@ class GitCommandError extends AppError {
 }
 
 export class GitWorkspace {
-  constructor(private root: string) {}
+  constructor(private root: string, private gitDir?: string) {}
 
   private async git(...args: string[]): Promise<Buffer> {
     try {
-      const { stdout } = await exec("git", ["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+      const location = this.gitDir ? [`--git-dir=${this.gitDir}`, `--work-tree=${this.root}`] : [];
+      const { stdout } = await exec("git", [...location, "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
         "-c", "commit.gpgSign=false", "-c", "user.name=open-template", "-c", "user.email=open-template@localhost", ...args], {
         cwd: this.root, env: { ...cleanEnv(), GIT_TERMINAL_PROMPT: "0" }, encoding: "buffer",
         maxBuffer: 24 * 1024 * 1024, windowsHide: true,
@@ -61,18 +63,62 @@ export class GitWorkspace {
     return { base, branch };
   }
 
-  async begin(source: Manifest, launcher: { filename: string; stub: string }): Promise<GitRun> {
+  async begin(source: Manifest): Promise<GitRun> {
     const dotGit = path.join(this.root, ".git");
     const entry = await fs.lstat(dotGit).catch(e => { if (e.code === "ENOENT") return null; throw e; });
-    if (!entry) {
-      if (Object.keys(source).some(file => file !== launcher.filename || !source[file].equals(Buffer.from(launcher.stub))))
-        throw new AppError("Initialize Git and commit the existing project before building with Codex.", 409);
-      await this.git("init", "--initial-branch=main");
-      if (source[launcher.filename]) await this.git("add", "--", launcher.filename);
-      await this.git("commit", "--allow-empty", "--no-gpg-sign", "-m", "open-template: Initialize project");
-    } else if (entry.isSymbolicLink() || !(entry.isDirectory() || entry.isFile())) {
+    if (!entry) return this.initialize(source, dotGit);
+    if (entry.isSymbolicLink() || !(entry.isDirectory() || entry.isFile())) {
       throw new AppError("The project has an unsafe .git entry.", 409);
     }
+    return this.checkedBaseline(source);
+  }
+
+  private async initialize(source: Manifest, dotGit: string) {
+    const scratchRoot = await checkedPath(this.root, ".studio-tmp");
+    await fs.mkdir(scratchRoot, { recursive: true });
+    const scratch = await fs.mkdtemp(path.join(scratchRoot, "git-init-"));
+    const repository = path.join(scratch, "repository");
+    const provisional = new GitWorkspace(this.root, repository);
+    try {
+      // Build and verify the initial commit before installing .git so a failed setup can be retried.
+      await provisional.git("init", "--initial-branch=main");
+      await provisional.excludeStudioFiles(await this.excludedPaths());
+      const files = (await provisional.entries()).filter(({ status, file }) => status === "??" && sourcePath(file)).map(({ file }) => file);
+      if (files.some(file => !Object.hasOwn(source, file)))
+        throw new AppError("Git found unexpected source paths while initializing the project. Check the project folder and retry.", 409);
+      await provisional.batches(["add"], files);
+      const tree = await provisional.tree(await provisional.value("write-tree"));
+      if (tree.size !== files.length)
+        throw new AppError("Git staged unexpected files while initializing the project.", 409);
+      await provisional.verifyTree(tree, files, source, file => `Git could not stage ${file} for the starting commit.`);
+      await provisional.git("commit", "--allow-empty", "--no-gpg-sign", "-m", "open-template: Initialize project");
+      const baseline = await provisional.checkedBaseline(source);
+      if (manifestHash(await manifest(this.root, ["AGENTS.md"])) !== manifestHash(source))
+        throw new AppError("Project files changed while initializing Git. Retry the build.", 409);
+      const appeared = await fs.lstat(dotGit).catch(e => { if (e.code === "ENOENT") return null; throw e; });
+      if (appeared) throw new AppError("A Git repository appeared during setup. Retry the build to use it.", 409);
+      await fs.rename(repository, dotGit);
+      return baseline;
+    } finally {
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  private async excludedPaths(dir = ""): Promise<string[]> {
+    const excluded: string[] = [];
+    for (const entry of await fs.readdir(path.join(this.root, dir), { withFileTypes: true })) {
+      const file = dir ? `${dir}/${entry.name}` : entry.name;
+      if (managed(file) || entry.name === ".git") continue;
+      if (!allowedEntry(entry.name)) {
+        if (!/[\r\n]/.test(file)) excluded.push("/" + file.replace(/[\\*?\[\] ]/g, "\\$&"));
+      } else if (entry.isDirectory()) {
+        excluded.push(...await this.excludedPaths(file));
+      }
+    }
+    return excluded;
+  }
+
+  private async checkedBaseline(source: Manifest): Promise<GitRun> {
     const top = await this.value("rev-parse", "--show-toplevel");
     if (await fs.realpath(top) !== await fs.realpath(this.root))
       throw new AppError("Open the Git repository root before building.", 409);
@@ -83,24 +129,24 @@ export class GitWorkspace {
     }
     const position = await this.position();
     const entries = await this.entries();
-    if (entries.some(({ status, file }) => status !== "!!" && !(status === "??" && managed(file))))
+    if (entries.some(({ status, file }) => status !== "!!" && !untrackedLocalFile(status, file)))
       throw new AppError("Commit or stash your existing Git changes before building with Codex.", 409);
     const baseline = await this.tree(position.base);
     await this.verifyTree(baseline, this.trackedSource(baseline), source, file =>
       `Commit or stash your existing Git changes before building with Codex. The Git baseline differs from ${file}.`);
     await this.excludeStudioFiles();
-    return { ...position, ignored: entries.filter(e => e.status === "!!" && !managed(e.file)).map(e => e.file) };
+    return { ...position, ignored: entries.filter(({ status, file }) => !managed(file) && (status === "!!" || untrackedLocalFile(status, file))).map(e => e.file) };
   }
 
-  private async excludeStudioFiles() {
+  private async excludeStudioFiles(additional: string[] = []) {
     const common = await fs.realpath(path.resolve(this.root, await this.value("rev-parse", "--git-common-dir")));
     const file = await checkedPath(common, "info/exclude");
     const previous = await fs.readFile(file, "utf8").catch(e => { if (e.code === "ENOENT") return ""; throw e; });
-    const entries = ["/.project-studio/", "/.agents/", "/.studio-tmp/", "/AGENTS.md"];
+    const entries = ["/.project-studio/", "/.agents/", "/.studio-tmp/", "/AGENTS.md", ...additional];
     const missing = entries.filter(entry => !previous.split(/\r?\n/).includes(entry));
     if (!missing.length) return;
     await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.appendFile(file, `\n# open-template local project files\n${missing.join("\n")}\n`);
+    await fs.appendFile(file, `\n# Files excluded from open-template source\n${missing.join("\n")}\n`);
   }
 
   async head(run: GitRun) {

@@ -578,12 +578,9 @@ Replace them to give the agent your requirements. Build anyway?`)) return;
         {importConflict && <ImportConflict key={importConflict.index} {...importConflict} />}
         {settingsOpen && <Settings settings={state.settings} busy={busy}
                                    onSave={saveSettings} onClose={() => setSettingsOpen(false)} />}
-        {validationOpen && <ValidationDialog onClose={() => setValidationOpen(false)} onOpenFile={file => {
+        {validationOpen && <ValidationDialog onClose={() => setValidationOpen(false)} onFix={async checkedAt => {
+          await workflowAction("/spec-validation/fix", { checkedAt });
           setValidationOpen(false);
-          closeDebug();
-          setWorkspaceTab("development");
-          setExplorerTab("files");
-          void openFile(file);
         }} />}
       </div>
   );

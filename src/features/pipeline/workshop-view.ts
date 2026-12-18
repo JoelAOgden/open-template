@@ -1,4 +1,5 @@
 import type { WorkflowStage, WorkflowView } from '../../../shared/workflow';
+import { publicAgentText } from '../../../shared/agent-events';
 
 export function currentWorker(w?: WorkflowView | null) {
   if (!w) return undefined;
@@ -8,18 +9,10 @@ export function currentWorker(w?: WorkflowView | null) {
 }
 export function latestUpdate(stage?: WorkflowStage): string | undefined {
   for (const line of [...stage?.attempts.at(-1)?.logs ?? []].reverse()) {
-    try {
-      const event = JSON.parse(line);
-      // Only public agent messages, never reasoning, command output or fabricated summaries.
-      const publicText = event.type === 'item.completed' && event.item?.type === 'agent_message' ? event.item.text
-        : event.type === 'message' && event.role === 'assistant' ? event.content
-          : event.type === 'assistant' && Array.isArray(event.message?.content)
-            ? event.message.content.filter((block: { type?: string; text?: unknown ;}) => block.type === 'text' && typeof block.text === 'string').map((block: { text: string ;}) => block.text).join(' ')
-            : undefined;
-      if (typeof publicText !== 'string') continue;
-      const text = publicText.replace(/```[\s\S]*?```/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim();
-      if (text) return text.length > 220 ? text.slice(0, 217).replace(/\s+\S*$/, '') + '…' : text;
-    } catch { /* Partial JSON and process logs are not public progress messages. */ }
+    const publicText = publicAgentText(line);
+    if (publicText === undefined) continue;
+    const text = publicText.replace(/```[\s\S]*?```/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim();
+    if (text) return text.length > 220 ? text.slice(0, 217).replace(/\s+\S*$/, '') + '…' : text;
   }
 }
 export function workshopState(w?: WorkflowView | null) {

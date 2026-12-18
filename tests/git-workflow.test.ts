@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { Store } from "../server/store.js";
 import { Studio } from "../server/studio.js";
 import { codexArguments, type CodexCall } from "../server/codex-cli.js";
+import { GitWorkspace } from "../server/workflow/git-workspace.js";
 
 const exec = promisify(execFile);
 const options = { fullSpec: false, source: "project" as const };
@@ -191,6 +192,59 @@ test("building a new project initializes its local baseline on explicit Build", 
   assert.equal(studio.workflows.active!.status, "accepted", studio.workflows.active!.error);
   assert.equal(await git("log", "-1", "HEAD^", "--format=%s"), "open-template: Initialize project");
   assert.equal(await git("show", "HEAD:app.txt"), "new project");
+});
+
+test("an older project gets a local source commit that Cancel can restore", async t => {
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const { studio, root, git } = await fixture(t, async call => {
+    assert.equal(call.cwd, root);
+    assert.equal(await git("show", "HEAD:app.txt"), "original code");
+    const tracked = (await git("ls-files")).split("\n");
+    assert.ok(tracked.includes(".gitignore"));
+    assert.ok(tracked.includes("app.txt"));
+    assert.ok(!tracked.some(file => /^(?:\.env|\.project-studio|\.agents|AGENTS\.md|node_modules|local-config\.json)/.test(file)));
+    await fs.writeFile(path.join(root, "app.txt"), "partial edit");
+    await fs.writeFile(path.join(root, "new.txt"), "partial addition");
+    started();
+    await new Promise<void>(resolve => call.signal.addEventListener("abort", () => resolve(), { once: true }));
+  }, false);
+  await fs.writeFile(path.join(root, "app.txt"), "original code");
+  await fs.writeFile(path.join(root, ".gitignore"), "/local-config.json\n!/.env.example\n");
+  await fs.writeFile(path.join(root, "local-config.json"), "local settings");
+  await fs.writeFile(path.join(root, ".env"), "local value");
+  await fs.writeFile(path.join(root, ".env.example"), "example value");
+  await fs.mkdir(path.join(root, "node_modules"));
+  await fs.writeFile(path.join(root, "node_modules", "dependency.js"), "dependency");
+  const applied = await studio.store.snapshot();
+  await studio.store.saveAppliedSnapshot(applied);
+  studio.store.state.appliedSnapshotHash = applied.hash;
+  await studio.store.saveState();
+
+  const run = await studio.workflows.create(options);
+  await Promise.race([ready, studio.workflows.waitForIdle().then(() => assert.fail(studio.workflows.active?.error))]);
+  assert.equal(run.direct, true);
+  assert.equal(await git("remote"), "");
+  await studio.workflows.cancel(run.id);
+  assert.equal(await git("rev-list", "--count", "HEAD"), "1");
+  assert.equal(await fs.readFile(path.join(root, "app.txt"), "utf8"), "original code");
+  assert.equal(await fs.readFile(path.join(root, "local-config.json"), "utf8"), "local settings");
+  assert.equal(await fs.readFile(path.join(root, ".env"), "utf8"), "local value");
+  assert.equal(await fs.readFile(path.join(root, ".env.example"), "utf8"), "example value");
+  await assert.rejects(fs.access(path.join(root, "new.txt")));
+  assert.equal(studio.store.state.appliedSnapshotHash, applied.hash);
+});
+
+test("an interrupted initial snapshot leaves an older project ready to retry", async t => {
+  const { studio, root, git } = await fixture(t, async () => {}, false);
+  await fs.writeFile(path.join(root, "app.txt"), "original code");
+  const initialSource = await studio.store.projectManifest();
+  await fs.writeFile(path.join(root, "app.txt"), "newer code");
+  const workspace = new GitWorkspace(root);
+  await assert.rejects(workspace.begin(initialSource), /changed while initializing Git/);
+  await assert.rejects(fs.access(path.join(root, ".git")));
+  await workspace.begin(await studio.store.projectManifest());
+  assert.equal(await git("show", "HEAD:app.txt"), "newer code");
 });
 
 test("restart finalizes a published Git commit without creating a second commit", async t => {
