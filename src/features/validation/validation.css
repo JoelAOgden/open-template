@@ -3,6 +3,62 @@
   max-width: calc(100vw - var(--space-px-32));
 }
 
+.validation-review {
+  --robot-color: var(--palette-191);
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  padding-block: var(--space-4);
+  text-align: center;
+}
+
+.validation-review .workshop-robot {
+  width: min(100%, 13rem);
+}
+
+.validation-review .robot-concern {
+  display: none;
+}
+
+.validation-review p {
+  margin: 0;
+}
+
+.validation-progress {
+  display: grid;
+  gap: var(--space-2);
+  width: min(100%, 20rem);
+}
+
+.validation-progress progress {
+  width: 100%;
+  height: var(--space-2);
+  accent-color: var(--blue);
+}
+
+.validation-progress p {
+  margin: 0;
+  font-size: var(--type-small);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .validation-review .robot-tool-arm {
+    transform-origin: 167px 161px;
+    animation: validation-lens 4s ease-in-out infinite;
+  }
+
+  .validation-review .inspection-scan {
+    animation: inspection-sweep 4s ease-in-out infinite;
+  }
+}
+
+@keyframes validation-lens {
+  0%, 100% { transform: rotate(-7deg); }
+  35% { transform: rotate(28deg); }
+  68% { transform: rotate(7deg); }
+  85% { transform: rotate(36deg); }
+}
+
 .validation-counts,
 .validation-findings {
   margin: 0;

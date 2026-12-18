@@ -39,7 +39,7 @@ For browser development, run `npm run dev` and open http://127.0.0.1:4310.
 
 ### Building with Codex and Git
 
-Install Git and open the repository root on a local branch. Start each Codex build with a clean working tree. On the first build in a new project, open-template initializes Git locally. For an existing folder without Git, initialize the repository and commit its source before building.
+Install Git and open the project folder. If the folder has no Git repository, the first Codex build initializes one and creates a local starting commit from the existing project source. For projects already using Git, open the repository root on a local branch and start each build with a clean working tree.
 
 Codex edits the selected working tree and can read its Git history. Each successful run creates a local commit. Cancel stops the agent, restores the starting commit and removes new untracked source files. Keep external source edits out of the working tree until the run finishes or is cancelled. Restore previous version records a new commit that reverses the latest run. The app keeps Studio files out of its commits using the repository’s local Git exclusions. Commits stay on your machine.
 
@@ -49,9 +49,9 @@ Saved draft runs, Gemini and Claude continue to use the draft workflow.
 
 ### Validating the specification
 
-Choose **Validate spec** to review the current documents against project source with the AI provider selected in Settings. The report groups missing, partial, and unverified requirements by section, and lets you open cited files. It is saved with the project. You can reopen the current report or run a fresh review.
+Open **Validate spec** and choose **Validate** to start a read-only AI review of the full specification against the project source and existing test code. The report counts implemented requirements and lists concrete changes for partial or missing ones by section. The app saves the report with the project.
 
-Validation inspects a read-only copy of the source and specification. It leaves both unchanged and doesn't launch the project. Runtime behavior that needs a live check appears as unverified.
+Choose **Fix findings** to start a build focused on the report's required changes. Review the updated code with **Validate spec** again. Validation uses source inspection throughout.
 
 ### Writing specifications with AI
 

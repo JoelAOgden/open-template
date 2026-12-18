@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { Snapshot, DefinitionDiff } from "../shared/model.js";
+import type { ValidationReport } from "../shared/spec-validation.js";
 import { AIDecisionSchema, type Workflow, type WorkflowView, type WorkflowInfo, type WorkflowStage, type StageKind, type SectionChange } from "../shared/workflow.js";
 import { AppError, atomicWrite, checkedPath, changes, copyManifest, hash, manifestHash, readSafe, type Manifest } from "./files.js";
 import { Store } from "./store.js";
@@ -163,17 +164,21 @@ export class Workflows {
     });
     return workflow?.status === "accepted" ? workflow.git?.commit ?? null : null;
   }
-  async create(options: { fullSpec: boolean; source: "project" | "saved-draft"; acceptancePolicy?: "automatic" | "manual" }) {
+  async create(options: { fullSpec: boolean; source: "project" | "saved-draft"; acceptancePolicy?: "automatic" | "manual"; validationReport?: ValidationReport }) {
     options={...options,acceptancePolicy:options.acceptancePolicy??"automatic"};
     this.idle();
     if (this.active && !["accepted", "dismissed"].includes(this.active.status)) throw new AppError("Resume, accept or dismiss the existing workflow first.", 409);
     const available = await this.agent.status(this.store.settings); if (!available.available) throw new AppError(available.error!, 503);
     const snapshot = await this.store.snapshot();
+    const validationReport = options.validationReport;
     const runtimePlatform = hostPlatform(), launch = launcher(runtimePlatform);
     const direct = this.store.layout === "folder" && options.source === "project" &&
       options.acceptancePolicy === "automatic" && (this.store.settings.provider ?? "codex") === "codex";
     const base = await this.store.projectManifest(this.store.codeDir);
-    const git = direct ? await this.git().begin(base, launch) : undefined;
+    const baseSourceHash = manifestHash(base);
+    if (validationReport && (validationReport.specificationHash !== snapshot.hash || validationReport.sourceHash !== baseSourceHash))
+      throw new AppError("The specification or code changed after the review. Run validation again before fixing findings.", 409);
+    const git = direct ? await this.git().begin(base) : undefined;
     const baselineHash = this.store.state.appliedSnapshotHash;
     let branchBaseline = baselineHash;
     if (git && branchBaseline) {
@@ -182,7 +187,7 @@ export class Workflows {
     }
     const before = options.fullSpec ? null : await this.store.appliedSnapshot(branchBaseline);
     const diff = definitionDiff(before, snapshot);
-    if (!diff.changes.length) throw new AppError("No definition changes. Choose Review full specification to check existing code against all documents.", 409);
+    if (!diff.changes.length && !validationReport) throw new AppError("No definition changes. Choose Review full specification to check existing code against all documents.", 409);
     let initial = base;
     if (options.source === "saved-draft") {
       if (!this.store.state.checkpoint) throw new AppError("No saved earlier draft.", 409);
@@ -195,9 +200,12 @@ export class Workflows {
     const singleSectionUpdate = !!branchBaseline && sections.length === 1
         && diff.changes.every(change => change.sectionId === sections[0].id);
     const selection = selectPipeline(before,snapshot,diff,sections,!!branchBaseline,options.fullSpec);
-    const w: Workflow = { git, acceptancePolicy:options.acceptancePolicy??"manual", ...(options.acceptancePolicy==="automatic"?{pipelineMode:selection.mode,diffStats:selection.stats}:{}), runtimePlatform, workspaceRoot: this.store.root, version: 1, executionMode: "prompt", validationPolicyVersion: 1, runtimePolicyVersion: 1, id, createdAt: stamp(), updatedAt: stamp(), status: "ready", snapshot,
-      baselineHash, baseSourceHash: manifestHash(base), sourceHash: manifestHash(initial), source: options.source,
-      settings: { ...this.store.settings }, decisionContext: await decisionContext(this.store, snapshot), sections, stages: options.acceptancePolicy==="automatic" ? selection.stages : fixedStages(sections, !singleSectionUpdate), sessions: {}, changedFiles: changes(base, initial), referenceHashes: {}, replies: [] };
+    const stages = validationReport
+      ? [{ ...stage("fix-validation-findings", "Fix validation findings", "implementing-changes", "fix-validation-findings"), promptTemplate: "fix-validation-findings" }]
+      : options.acceptancePolicy === "automatic" ? selection.stages : fixedStages(sections, !singleSectionUpdate);
+    const w: Workflow = { git, acceptancePolicy:options.acceptancePolicy??"manual", ...(options.acceptancePolicy==="automatic"&&!validationReport?{pipelineMode:selection.mode,diffStats:selection.stats}:{}), runtimePlatform, workspaceRoot: this.store.root, version: 1, executionMode: "prompt", validationPolicyVersion: 1, runtimePolicyVersion: 1, id, createdAt: stamp(), updatedAt: stamp(), status: "ready", snapshot,
+      baselineHash, baseSourceHash, sourceHash: manifestHash(initial), source: options.source,
+      settings: { ...this.store.settings }, decisionContext: await decisionContext(this.store, snapshot), sections, stages, sessions: {}, changedFiles: changes(base, initial), referenceHashes: {}, replies: [] };
     const root = await this.root(w); await fs.mkdir(root, { recursive: true });
     if (!git) {
       await copyManifest(initial, await this.output(w));
@@ -209,6 +217,12 @@ export class Workflows {
     }
     const decisionPath = git ? this.decisionPath(w) : undefined;
     const refs = workspaceReferences(snapshot, runtimePlatform, decisionPath);
+    if (validationReport) {
+      const documents = validationReport.documents.map(document => ({
+        ...document, findings: document.findings.filter(finding => finding.status !== "implemented"),
+      })).filter(document => document.findings.length);
+      refs.set("validation-fixes.json", JSON.stringify({ reviewedAt: validationReport.checkedAt, documents }, null, 2));
+    }
     if (before) for (const [name, text] of workspaceReferences(before, runtimePlatform, decisionPath)) refs.set(`before/${name}`, text);
     refs.set("changes/index.json", JSON.stringify({ baseSnapshotHash: diff.baseSnapshotHash, snapshotHash: snapshot.hash,
       changes: diff.changes.map((c, i) => ({ ...c, diff: undefined, patch: `changes/patch-${i}.diff` })), sections }, null, 2));
@@ -421,10 +435,11 @@ export class Workflows {
       .replaceAll("{diffs}", JSON.stringify(path.join(root, "changes/index.json")))
       .replaceAll("{section}", JSON.stringify(section?.name ?? ""))
       .replaceAll("{sectionDiff}", JSON.stringify(path.join(root, `changes/section-${section?.id}.json`)))
+      .replaceAll("{validationFixes}", JSON.stringify(path.join(root, "validation-fixes.json")))
       + (w.git
         ? `\nRead ${JSON.stringify(path.join(root, "AGENTS.md"))} and ${JSON.stringify(path.join(root, "results/context.json"))} for frozen project guidance and user notes.\n`
         : `\nRead ../${w.archivedStages?.length ? "prompts/project-guidance.md" : "AGENTS.md"} and ../results/context.json for project guidance and user notes. Work only inside the project directory.\n`)
-      + "For local website inspection, use Studio Chromium via the STUDIO_BROWSER_CLIENT environment variable. Read STUDIO_BROWSER_GUIDE for commands; this avoids launching Chromium inside the coding sandbox.\n"
+      + (s.promptTemplate === "fix-validation-findings" ? "" : "For local website inspection, use Studio Chromium via the STUDIO_BROWSER_CLIENT environment variable. Read STUDIO_BROWSER_GUIDE for commands; this avoids launching Chromium inside the coding sandbox.\n")
       + (w.archivedStages?.length ? "This run now uses one implementation prompt per step; this supersedes frozen instructions requiring analysis reports, JSON responses, review gates or recovery agents. Continue from the existing code.\n" : "");
   }
   private async execute(w: Workflow, signal: AbortSignal) {
@@ -464,6 +479,7 @@ export class Workflows {
             for (let round = 0; ; round++) {
               a.output = await this.agent.run({
                 cwd: output, prompt, writable: writeKinds.has(s.kind), directGit: !!w.git,
+                ...(s.promptTemplate === "fix-validation-findings" ? { browser: false } : {}),
                 sessionId: w.sessions[s.sessionKey],
                 settings: w.settings, resultFile: path.join(controls, "response.txt"), signal, onEvent,
                 onSession: id => { a.sessionId = id; w.sessions[s.sessionKey] = id; },

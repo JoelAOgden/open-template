@@ -16,11 +16,11 @@ const studio = new Studio(new Store(path.join(root,"projects","fixture"),"folder
       const document = documents.find((item: { section: string }) => item.section === "Features");
       const spec = await fs.readFile(path.join(call.cwd, document.path), "utf8");
       const requirement = spec.includes("Export saved reports as CSV.") ? "Export saved reports as CSV" : "Review the saved requirements";
-      return { status: "completed", summary: JSON.stringify({ documents: [{ documentId: document.id, findings: [
-        { requirement, status: "missing", evidence: "No CSV export was found in the project source.", files: [] },
-        { requirement: "Launch from the project folder", status: "partial", evidence: "The project still uses its starter launcher.", files: [launcher().filename] },
-        { requirement: "Provide a launcher file", status: "implemented", evidence: "The launcher exists in the project root.", files: [launcher().filename] },
-      ] }] }), requirements: [], findings: [] };
+      return { status: "completed", summary: JSON.stringify({ documents: documents.map((item: { id: string }) => ({ documentId: item.id, findings: item.id === document.id ? [
+        { requirement, status: "missing", requiredChange: "Add an Export CSV action.", evidence: "No CSV export was found in the project source.", files: [] },
+        { requirement: "Launch from the project folder", status: "partial", requiredChange: "Implement the project launcher.", evidence: "The project still uses its starter launcher.", files: [launcher().filename] },
+        { requirement: "Provide a launcher file", status: "implemented", requiredChange: null, evidence: "The launcher exists in the project root.", files: [launcher().filename] },
+      ] : [] })) }), requirements: [], findings: [] };
     }
     if (call.prompt.startsWith("Help the user write one specification")) {
       const context = JSON.parse(await fs.readFile(path.join(call.cwd, "context.json"), "utf8"));
