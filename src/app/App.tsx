@@ -8,7 +8,7 @@ import { useConfirm } from "../components/patterns/ConfirmDialog";
 import { CodeBlock, Text } from "../components/ui/Typography";
 import { Input } from "../components/ui/Fields";
 import { Button } from "../components/ui/Button";
-import { ProjectMenu } from "../features/projects/ProjectMenu";
+import { useNativeFileMenu, type ProjectAction } from "../features/projects/project-actions";
 import { hasPlaceholder, sectionTemplates, templateNodes } from "../../shared/section-templates";
 import { ProjectsDialog } from "../features/projects/ProjectsDialog";
 import { WorkflowPanel } from "../features/pipeline/WorkflowPanel";
@@ -66,7 +66,7 @@ export function App() {
   }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [validationOpen, setValidationOpen] = useState(false);
-  const [projectsOpen, setProjectsOpen] = useState<"new" | "open" | null>(null);
+  const [projectsOpen, setProjectsOpen] = useState<ProjectAction | null>(null);
   const importState = useRef({ busy: false, epoch: 0 });
   const [applyNotice, setApplyNotice] = useState("");
   const [launching, setLaunching] = useState(false);
@@ -175,6 +175,15 @@ Replace them to give the agent your requirements. Build anyway?`)) return;
   };
   const unfinishedWorkflow = !!state?.workflow && !["accepted", "dismissed"].includes(state.workflow.status);
   const busy = acting || launching || importing || state?.busy === true;
+  const showProjects = (action: ProjectAction) => {
+    if (!state || projectsOpen || modal || importConflict || validationOpen || settingsOpen) return;
+    if (busy) {
+      setError("Finish the active operation before switching projects.");
+      return;
+    }
+    setProjectsOpen(action);
+  };
+  useNativeFileMenu(showProjects);
   const displayedSaveStatus = importing ? "Importing…" : saveStatus;
   const refreshKey = state?.workflow?.direct
     ? `${state.workflow.id}:${state.workflow.status}:${state.workflow.sourceHash}`
@@ -284,8 +293,8 @@ Replace them to give the agent your requirements. Build anyway?`)) return;
         />
         <header className="topbar">
           <span className="app-name">open-template</span>
-          <ProjectMenu name={state.project.name} path={state.workspace?.path} busy={busy} disabled={importing || acting} beforeOpen={flush}
-                       onNew={() => setProjectsOpen("new")} onOpen={() => setProjectsOpen("open")} onRename={() => showModal({ type: "project" })} />
+          <Button variant="quiet" className="project-name" aria-label="Rename project" title={state.workspace?.path}
+                  disabled={importing || acting} onClick={() => showModal({ type: "project" })}>{state.project.name}</Button>
           <Tabs className="workspace-tabs" role="tablist" aria-label="Workspace" >
             {(["development", "pipeline"] as const).map(tab => <Tab key={tab} id={`${tab}-tab`} role="tab" aria-selected={workspaceTab === tab && !debugOpen} aria-controls={`${tab}-panel`} tabIndex={workspaceTab === tab ? 0 : -1} onClick={() => { closeDebug(); setWorkspaceTab(tab); }}>
               {tab === "development" ? "Development" : "Pipeline"}{tab === "pipeline" && state.workflow?.status === "running" && <span className="activity-dot" aria-label="Running" />}
@@ -566,7 +575,7 @@ Replace them to give the agent your requirements. Build anyway?`)) return;
             <ChangesView run={state.run} />
           </details>}
         </WorkspaceView>
-        {projectsOpen && <ProjectsDialog initialMode={projectsOpen} onClose={() => setProjectsOpen(null)} beforeOpen={flush} busy={busy} />}
+        {projectsOpen && <ProjectsDialog mode={projectsOpen} onClose={() => setProjectsOpen(null)} beforeOpen={flush} busy={busy} />}
         {debugOpen && (
             <DebugPage
                 onClose={closeDebug}
